@@ -1,0 +1,65 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Coleções isoladas por usuário autenticado
+    match /users/{userId} {
+      allow read, write: if isOwner(userId);
+
+      match /assets/{assetId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /transactions/{txId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /brokers/{brokerId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /dividends/{divId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /emergency_expenses/{expId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /planned_incomes/{incId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /fundamentals/{tickerId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /settings/{docId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /chat_sessions/{sessionId} {
+        allow read, write: if isOwner(userId);
+      }
+    }
+
+    // Coleções Globais Compartilhadas (leitura/escrita autenticada, sem delete)
+    match /market_statements/{statementId} {
+      allow read, create, update: if isAuthenticated();
+      allow delete: if false;
+    }
+
+    match /sector_benchmarks/{sectorId} {
+      allow read, create, update: if isAuthenticated();
+      allow delete: if false;
+    }
+  }
+}

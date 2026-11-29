@@ -1,0 +1,360 @@
+import express from 'express';
+import multer from 'multer';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import {
+  fetchAutoDividends,
+  fetchBatchQuotes,
+  fetchBCBFixedIncomeRates,
+  fetchFundamentalsForTicker,
+  fetchHistoricalQuotes,
+  fetchSingleQuote,
+  fetchTesouroDiretoTitles,
+  searchMarketTickers,
+} from './server/marketService.js';
+import {
+  getOrIngestCompanyBundle,
+  publishStatement,
+  queryScreener,
+} from './server/statementsService.js';
+import {
+  extractStatementFromPdfText,
+  runAdvisorChat,
+  runAssetAnalysis,
+  runPortfolioAudit,
+  runPortfolioDiagnostic,
+  runScreenerAnalysis,
+  runSmartAporteInsight,
+  runStatementAnalysis,
+  streamGlobalChatbot,
+} from './server/aiService.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const isProd = process.env.NODE_ENV === 'production';
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 },
+});
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '6mb' }));
+
+  // =========================================================================
+  // 1. Mercado & Renda Fixa
+  // =========================================================================
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      status: 'ok',
+      service: 'InvestDash API',
+      version: '2.0.0',
+      aiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      aiModel: process.env.GEMINI_MODEL || 'gemini-4-hydrogen',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/search', async (req, res) => {
+    try {
+      const q = String(req.query.q || '');
+      const results = await searchMarketTickers(q);
+      res.json({ results });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao buscar ativos' });
+    }
+  });
+
+  app.get('/api/quote/:ticker', async (req, res) => {
+    try {
+      const quote = await fetchSingleQuote(req.params.ticker);
+      res.json(quote);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao obter cotação' });
+    }
+  });
+
+  const handleBatchQuotes = async (req: express.Request, res: express.Response) => {
+    try {
+      const raw = req.method === 'POST' ? req.body?.tickers : req.query.tickers;
+      const tickers = Array.isArray(raw)
+        ? raw.map(String)
+        : String(raw || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+      const data = await fetchBatchQuotes(tickers);
+      res.json(data);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao obter cotações em lote' });
+    }
+  };
+  app.get('/api/quotes', handleBatchQuotes);
+  app.post('/api/quotes', handleBatchQuotes);
+
+  const handleHistoricalQuotes = async (req: express.Request, res: express.Response) => {
+    try {
+      const raw = req.method === 'POST' ? req.body?.tickers : req.query.tickers;
+      const rangeMonths = Number(req.method === 'POST' ? req.body?.rangeMonths : req.query.rangeMonths) || 12;
+      const tickers = Array.isArray(raw)
+        ? raw.map(String)
+        : String(raw || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+      const history = await fetchHistoricalQuotes(tickers, rangeMonths);
+      res.json({ history });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao obter histórico de cotações' });
+    }
+  };
+  app.get('/api/historical-quotes', handleHistoricalQuotes);
+  app.post('/api/historical-quotes', handleHistoricalQuotes);
+
+  app.get('/api/fundamentals/:ticker', async (req, res) => {
+    try {
+      const ticker = req.params.ticker;
+      let statementLtm: any = undefined;
+      try {
+        statementLtm = getOrIngestCompanyBundle(ticker).ltm;
+      } catch {
+        // ignore
+      }
+      const data = await fetchFundamentalsForTicker(ticker, statementLtm);
+      res.json(data);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao buscar fundamentos' });
+    }
+  });
+
+  app.get('/api/tesouro-direto/titulos', async (_req, res) => {
+    try {
+      const titulos = await fetchTesouroDiretoTitles();
+      res.json({ titulos, updatedAt: new Date().toISOString() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao buscar Tesouro Direto' });
+    }
+  });
+
+  app.get('/api/fixed-income/rates', async (_req, res) => {
+    try {
+      const rates = await fetchBCBFixedIncomeRates();
+      res.json(rates);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao buscar taxas BCB' });
+    }
+  });
+
+  app.post('/api/auto-dividends', async (req, res) => {
+    try {
+      const positions = Array.isArray(req.body?.positions) ? req.body.positions : [];
+      const dividends = await fetchAutoDividends(positions);
+      res.json({ dividends });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao capturar proventos automáticos' });
+    }
+  });
+
+  // =========================================================================
+  // 2. Demonstrativos & Screener
+  // =========================================================================
+  app.get('/api/statements/screener', (req, res) => {
+    try {
+      const numOrUndef = (v: any) => (v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : undefined);
+      const data = queryScreener({
+        sector: req.query.sector ? String(req.query.sector) : undefined,
+        search: req.query.search ? String(req.query.search) : undefined,
+        minRoe: numOrUndef(req.query.minRoe),
+        minRoic: numOrUndef(req.query.minRoic),
+        maxDebtEbitda: numOrUndef(req.query.maxDebtEbitda),
+        minLiquidity: numOrUndef(req.query.minLiquidity),
+        minNetMargin: numOrUndef(req.query.minNetMargin),
+      });
+      res.json(data);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao consultar screener' });
+    }
+  });
+
+  app.get('/api/statements/company/:ticker', (req, res) => {
+    try {
+      const bundle = getOrIngestCompanyBundle(req.params.ticker);
+      res.json(bundle);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao carregar demonstrativos da empresa' });
+    }
+  });
+
+  app.post('/api/statements/upload-pdf', upload.single('file'), async (req, res) => {
+    try {
+      const file = req.file;
+      let textContent = String(req.body?.textContent || '');
+      const fileName = file?.originalname || String(req.body?.fileName || 'release.pdf');
+
+      if (file?.buffer && !textContent) {
+        try {
+          // Dynamically import pdf-parse to avoid initialization side effects
+          const pdfMod: any = await import('pdf-parse/lib/pdf-parse.js');
+          const parser = pdfMod.default || pdfMod;
+          const parsed = await parser(file.buffer);
+          textContent = parsed?.text || '';
+        } catch {
+          textContent = file.buffer.toString('utf8').replace(/[^\x20-\x7E\n]/g, ' ').slice(0, 15000);
+        }
+      }
+
+      const result = await extractStatementFromPdfText(textContent, fileName);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao extrair demonstrativo do PDF' });
+    }
+  });
+
+  app.post('/api/statements/publish', (req, res) => {
+    try {
+      const published = publishStatement(req.body);
+      res.json(published);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao publicar demonstrativo' });
+    }
+  });
+
+  // =========================================================================
+  // 3. Inteligência Artificial (Gemini Server-Side Exclusivo)
+  // =========================================================================
+  app.post('/api/ai/portfolio-audit', async (req, res) => {
+    try {
+      const result = await runPortfolioAudit(req.body);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro na auditoria de IA' });
+    }
+  });
+
+  app.post('/api/ai/chat', async (req, res) => {
+    try {
+      const result = await runAdvisorChat(req.body?.messages || [], req.body?.portfolioContext || {});
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro no chat consultor' });
+    }
+  });
+
+  app.post('/api/ai/asset-analysis', async (req, res) => {
+    try {
+      const { ticker, fundamentals } = req.body || {};
+      let bundle: any;
+      try {
+        if (ticker) bundle = getOrIngestCompanyBundle(ticker);
+      } catch {
+        // ignore
+      }
+      const result = await runAssetAnalysis(ticker || 'ATIVO', fundamentals || {}, bundle);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro na análise de ativo' });
+    }
+  });
+
+  app.post('/api/ai/smart-aporte-insight', async (req, res) => {
+    try {
+      const result = await runSmartAporteInsight(req.body);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro no parecer de Smart Aporte' });
+    }
+  });
+
+  app.post('/api/ai/portfolio-diagnostic', async (req, res) => {
+    try {
+      const result = await runPortfolioDiagnostic(req.body);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro no diagnóstico de carteira' });
+    }
+  });
+
+  app.post('/api/ai/screener-analysis', async (req, res) => {
+    try {
+      const { companies = [], filters = {}, sectorBenchmark } = req.body || {};
+      const result = await runScreenerAnalysis(companies, filters, sectorBenchmark);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro na análise do Screener' });
+    }
+  });
+
+  app.post('/api/ai/statement-analysis', async (req, res) => {
+    try {
+      const ticker = req.body?.ticker;
+      const bundle = req.body?.bundle || (ticker ? getOrIngestCompanyBundle(ticker) : null);
+      if (!bundle) {
+        res.status(400).json({ error: 'Ticker ou bundle de demonstrativos obrigatório' });
+        return;
+      }
+      const result = await runStatementAnalysis(bundle);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro na análise de demonstrativos' });
+    }
+  });
+
+  // NEW: Global Financial Chatbot with SSE Streaming & Function Calling
+  app.post('/api/ai/global-chat/stream', async (req, res) => {
+    try {
+      await streamGlobalChatbot(res, {
+        messages: req.body?.messages || [],
+        screenContext: req.body?.screenContext || {},
+        portfolioContext: req.body?.portfolioContext || {},
+      });
+    } catch (err: any) {
+      if (!res.headersSent) {
+        res.status(500).json({ error: err?.message || 'Erro no streaming do chatbot global' });
+      } else {
+        res.end();
+      }
+    }
+  });
+
+  // =========================================================================
+  // 4. PWA no-cache headers + Vite Middleware (dev) / Static Dist (prod)
+  // =========================================================================
+  app.use((req, res, next) => {
+    if (req.path === '/sw.js' || req.path === '/' || req.path.endsWith('.html')) {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    }
+    next();
+  });
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir, { maxAge: '1d', setHeaders: (res, filePath) => {
+      if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      }
+    }}));
+    app.get('/{*splat}', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[InvestDash] Server listening on http://localhost:${PORT} (${isProd ? 'production' : 'development'})`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('[InvestDash] Fatal startup error:', err);
+  process.exit(1);
+});

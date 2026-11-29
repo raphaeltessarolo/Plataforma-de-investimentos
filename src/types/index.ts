@@ -1,0 +1,384 @@
+export type AssetCategory =
+  | 'Ações'
+  | 'FIIs'
+  | 'Renda Fixa'
+  | 'Cripto'
+  | 'Reserva de Emergência'
+  | 'Exterior';
+
+export type AssetCurrency = 'BRL' | 'USD';
+
+export type FixedIncomeIndexer = 'CDI' | 'IPCA' | 'PRE' | 'SELIC';
+
+export interface Asset {
+  id: string;
+  ticker: string;
+  name: string;
+  type: string;
+  category: AssetCategory;
+  sector: string;
+  isEmergencyReserve: boolean;
+  currency: AssetCurrency;
+  currentPrice: number;
+  ceilingPrice?: number;
+  // Renda Fixa / Tesouro Direto
+  indexer?: FixedIncomeIndexer;
+  indexerRate?: number; // ex: 110 (% CDI), 6.5 (IPCA + 6.5%), 12.8 (% a.a. PRE)
+  issueDate?: string; // YYYY-MM-DD
+  maturityDate?: string; // YYYY-MM-DD
+  taxExempt?: boolean; // LCI/LCA/CRI/CRA/Debênture Incentivada
+  institution?: string;
+  tesouroTitle?: string;
+  createdAt?: string;
+}
+
+export interface Transaction {
+  id: string;
+  date: string; // ISO YYYY-MM-DD
+  asset_id: string;
+  broker_id: string;
+  type: 'buy' | 'sell';
+  quantity: number;
+  price: number;
+  costs: number;
+}
+
+export interface Broker {
+  id: string;
+  name: string;
+}
+
+export type DividendType = 'Dividendo' | 'JCP' | 'Rendimento';
+
+export interface Dividend {
+  id: string;
+  asset_id: string;
+  date: string; // YYYY-MM-DD
+  type: DividendType;
+  value: number;
+}
+
+export interface EmergencyExpense {
+  id: string;
+  description: string;
+  value: number;
+  date: string; // YYYY-MM-DD
+  paid: boolean;
+}
+
+export interface PlannedIncome {
+  id: string;
+  description: string;
+  value: number;
+  date: string; // YYYY-MM-DD
+  received: boolean;
+}
+
+export interface FundamentalWatchItem {
+  id: string;
+  ticker: string;
+  createdAt: string;
+}
+
+export interface RebalanceTargets {
+  macro: Record<string, number>; // category -> %
+  wallets: Record<string, string[]>; // category -> sub-wallet names
+  meso: Record<string, number>; // sub-wallet name -> % within category
+  assetWallets: Record<string, string>; // asset_id -> sub-wallet name
+  micro: Record<string, number>; // asset_id -> % target within sub-wallet or category
+  ceilingPrices: Record<string, number>; // asset_id -> ceiling price
+  ignoredAssets: string[]; // asset_id[]
+  defaultAporte: number;
+  onlyBelowCeiling: boolean;
+}
+
+export interface UserSettings {
+  exchangeRate: number;
+  autoExchangeRate?: boolean;
+  targets: RebalanceTargets;
+  lastTransactionsImport?: string;
+  lastDividendsImport?: string;
+}
+
+// Market Quotes & Fixed Income Rates
+export interface QuoteData {
+  ticker: string;
+  symbol: string;
+  price: number;
+  previousClose: number;
+  change: number;
+  changePercent: number;
+  currency: string;
+  name?: string;
+  marketCap?: number;
+  dividendYield?: number;
+  trailingPE?: number;
+  priceToBook?: number;
+  updatedAt: string;
+  source?: string;
+}
+
+export interface FixedIncomeRates {
+  cdi: number; // % a.a.
+  selic: number; // % a.a.
+  ipca: number; // % 12m
+  updatedAt: string;
+  source?: string;
+}
+
+export interface TesouroTitle {
+  code: string;
+  name: string;
+  indexer: FixedIncomeIndexer;
+  rateLabel: string;
+  annualRate: number;
+  unitPrice: number;
+  minInvestment: number;
+  maturityDate: string;
+}
+
+export interface FundamentalsData {
+  ticker: string;
+  name: string;
+  sector: string;
+  price: number;
+  currency: string;
+  lpa: number;
+  vpa: number;
+  lpa5yAvg: number;
+  vpa5yAvg: number;
+  dividendPerShare12m: number;
+  dividendPerShare5yAvg: number;
+  dividendYield: number;
+  pe: number;
+  pvp: number;
+  roe: number;
+  roic: number;
+  netMargin: number;
+  netDebtEbitda: number;
+  evEbitda: number;
+  marketCap: number;
+  grahamPrice: number;
+  grahamPrice5y: number;
+  bazinPrice: number;
+  bazinPrice5y: number;
+  history: Array<{
+    year: string;
+    lpa: number;
+    vpa: number;
+    dpa: number;
+    roe: number;
+  }>;
+  source?: string;
+}
+
+// Market Statements & Screener
+export type StatementPeriodType = 'ITR' | 'DFP' | 'LTM';
+
+export interface RawDRE {
+  receitaLiquida: number;
+  custoBensServicos: number;
+  lucroBruto: number;
+  despesasOperacionais: number;
+  ebit: number;
+  ebitda: number;
+  resultadoFinanceiro: number;
+  impostoRenda: number;
+  lucroLiquido: number;
+}
+
+export interface RawBalanceSheet {
+  ativoTotal: number;
+  ativoCirculante: number;
+  caixaEquivalentes: number;
+  passivoCirculante: number;
+  dividaBruta: number;
+  dividaLiquida: number;
+  patrimonioLiquido: number;
+}
+
+export interface StatementMultiples {
+  roe: number; // %
+  roic: number; // %
+  margemBruta: number; // %
+  margemEbitda: number; // %
+  margemLiquida: number; // %
+  dividaLiquidaEbitda: number; // x
+  liquidezCorrente: number; // x
+  pl: number; // x
+  pvp: number; // x
+  evEbitda: number; // x
+  dy: number; // %
+  cagrReceita5a?: number; // %
+  cagrLucro5a?: number; // %
+}
+
+export interface DiagnosticBadge {
+  id: string;
+  label: string;
+  tone: 'positive' | 'warning' | 'danger' | 'neutral';
+  description: string;
+}
+
+export interface MarketStatement {
+  id: string;
+  ticker: string;
+  companyName: string;
+  sector: string;
+  periodType: StatementPeriodType;
+  periodLabel: string; // e.g., "3T2026", "2025", "LTM"
+  fiscalYear: number;
+  quarter?: number;
+  priceAtPeriod: number;
+  marketCap: number; // in R$ millions
+  dre: RawDRE;
+  balanceSheet: RawBalanceSheet;
+  multiples: StatementMultiples;
+  badges: DiagnosticBadge[];
+  updatedAt: string;
+  source?: string;
+}
+
+export interface SectorBenchmark {
+  sector: string;
+  companyCount: number;
+  roe: number;
+  roic: number;
+  margemLiquida: number;
+  margemEbitda: number;
+  dividaLiquidaEbitda: number;
+  liquidezCorrente: number;
+  updatedAt: string;
+}
+
+export interface CompanyStatementsBundle {
+  ticker: string;
+  companyName: string;
+  sector: string;
+  ltm: MarketStatement;
+  quarterly: MarketStatement[]; // 12 quarters ITR
+  annual: MarketStatement[]; // 5 years DFP
+  benchmark: SectorBenchmark;
+  peers: MarketStatement[];
+}
+
+// Computed Consolidated Position
+export interface ConsolidatedPosition {
+  asset: Asset;
+  quantity: number;
+  averagePrice: number; // in asset currency
+  totalCostOriginal: number;
+  totalCostBRL: number;
+  currentPriceOriginal: number;
+  currentValueOriginal: number;
+  currentValueBRL: number;
+  unrealizedPnlBRL: number;
+  unrealizedPnlPercent: number;
+  realizedPnlBRL: number;
+  dividendsReceivedBRL: number;
+  totalReturnBRL: number;
+  totalReturnPercent: number;
+  weightPercent: number;
+  brokerDistribution: Record<string, number>; // broker_id -> qty
+  fixedIncomeGrossBRL?: number;
+  fixedIncomeNetBRL?: number;
+  fixedIncomeTaxBRL?: number;
+  fixedIncomeTaxRate?: number;
+  ceilingPrice?: number;
+  belowCeiling?: boolean;
+}
+
+export type PerformancePeriod = '30d' | 'mes' | '1ano' | '12m' | 'global';
+
+// AI Structured Responses
+export interface PortfolioAuditResult {
+  healthScore: number;
+  summary: string;
+  subscores: {
+    diversification: number;
+    risk: number;
+    income: number;
+    alignment: number;
+  };
+  strengths: string[];
+  risks: string[];
+  actionPlan: Array<{
+    priority: 'alta' | 'media' | 'baixa';
+    title: string;
+    detail: string;
+  }>;
+  modelUsed?: string;
+}
+
+export interface ScreenerAIResult {
+  executiveSummary: string;
+  highlights: {
+    quality: { ticker: string; rationale: string };
+    solidity: { ticker: string; rationale: string };
+    valuation: { ticker: string; rationale: string };
+  };
+  peerComparison: string;
+  riskAlerts: string[];
+  modelUsed?: string;
+}
+
+export interface CompanyStatementAIResult {
+  headline: string;
+  pillars: {
+    qualityAndProfitability: string;
+    financialHealthAndRisks: string;
+    valuationAndGrowth: string;
+    sectorPositioning: string;
+  };
+  strengths: string[];
+  risks: string[];
+  watchpoints: string[];
+  modelUsed?: string;
+}
+
+// Global Chatbot Types
+export type AppPageId =
+  | 'dashboard'
+  | 'screener'
+  | 'ai-advisor'
+  | 'sectors'
+  | 'watchlist'
+  | 'brokers'
+  | 'transactions'
+  | 'dividends'
+  | 'emergency'
+  | 'smart-aporte'
+  | 'fundamentals'
+  | 'irpf'
+  | 'settings';
+
+export interface ActiveScreenContext {
+  page: AppPageId;
+  pageTitle: string;
+  summary?: string;
+  data?: Record<string, unknown>;
+}
+
+export interface ChatToolEvent {
+  name: string;
+  label: string;
+  args?: Record<string, unknown>;
+  status: 'running' | 'done';
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  timestamp: string;
+  pageContext?: string;
+  toolsUsed?: ChatToolEvent[];
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messages: ChatMessage[];
+}
