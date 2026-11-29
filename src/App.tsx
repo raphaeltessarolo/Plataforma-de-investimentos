@@ -6,6 +6,7 @@ import { QuotesProvider } from './contexts/QuotesContext';
 import { PortfolioProvider } from './contexts/PortfolioContext';
 import { ChatbotProvider } from './contexts/ChatbotContext';
 import { Layout } from './components/Layout';
+import { FirebaseConnectModal } from './components/FirebaseConnectModal';
 import { DashboardPage } from './pages/DashboardPage';
 import { SectorComparisonPage } from './pages/SectorComparisonPage';
 import { AIAdvisorPage } from './pages/AIAdvisorPage';
@@ -56,7 +57,15 @@ function ActivePageRouter() {
 }
 
 function AuthenticatedShell() {
-  const { user, loading, signInWithGoogle, enterDemoMode, error } = useAuth();
+  const {
+    user,
+    loading,
+    signInWithGoogle,
+    enterDemoMode,
+    firebaseConfig,
+    setFirebaseModalOpen,
+    error,
+  } = useAuth();
 
   if (loading) {
     return (
@@ -65,7 +74,7 @@ function AuthenticatedShell() {
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-slate-900 text-teal-400">
             <BarChart3 className="h-6 w-6 animate-pulse" />
           </div>
-          <p className="mt-3 text-sm font-medium text-slate-600">Carregando InvestDash...</p>
+          <p className="mt-3 text-sm font-medium text-slate-600">Conectando ao InvestDash...</p>
         </div>
       </div>
     );
@@ -85,8 +94,15 @@ function AuthenticatedShell() {
             </div>
           </div>
 
-          <p className="mt-5 text-xs leading-relaxed text-slate-600">
-            Acesse sua conta com Google para sincronizar sua carteira com segurança no Cloud Firestore ou explore imediatamente no Modo Demonstração Local.
+          {firebaseConfig && (
+            <div className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-900">
+              Firebase conectado ao projeto <strong className="font-mono-num">{firebaseConfig.projectId}</strong>
+              {firebaseConfig.firestoreDatabaseId ? ` (DB: ${firebaseConfig.firestoreDatabaseId})` : ''}.
+            </div>
+          )}
+
+          <p className="mt-4 text-xs leading-relaxed text-slate-600">
+            Entre com sua conta Google para carregar sua base real do Cloud Firestore ou explore no Modo Demonstração Local.
           </p>
 
           {error && (
@@ -110,8 +126,16 @@ function AuthenticatedShell() {
             >
               <Sparkles className="h-4 w-4 text-teal-600" /> Entrar no Modo Demonstração
             </button>
+            <button
+              type="button"
+              onClick={() => setFirebaseModalOpen(true)}
+              className="w-full pt-1 text-center text-xs font-medium text-teal-700 hover:underline"
+            >
+              Configurar / trocar projeto Firebase
+            </button>
           </div>
         </div>
+        <FirebaseConnectModal />
       </div>
     );
   }

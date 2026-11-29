@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'fs';
 import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -40,22 +41,78 @@ const upload = multer({
   limits: { fileSize: 15 * 1024 * 1024 },
 });
 
+function readRuntimeFirebaseConfig() {
+  // 1. Check optional firebase-applet-config.json in repo root
+  let fileCfg: Record<string, string> = {};
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      fileCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    }
+  } catch {
+    // ignore invalid json
+  }
+
+  const pick = (...keys: string[]) => {
+    for (const k of keys) {
+      const v = process.env[k]?.trim();
+      if (v) return v;
+    }
+    return '';
+  };
+
+  const apiKey = pick('VITE_FIREBASE_API_KEY', 'FIREBASE_API_KEY') || fileCfg.apiKey || '';
+  const authDomain = pick('VITE_FIREBASE_AUTH_DOMAIN', 'FIREBASE_AUTH_DOMAIN') || fileCfg.authDomain || '';
+  const projectId = pick('VITE_FIREBASE_PROJECT_ID', 'FIREBASE_PROJECT_ID') || fileCfg.projectId || '';
+  const storageBucket = pick('VITE_FIREBASE_STORAGE_BUCKET', 'FIREBASE_STORAGE_BUCKET') || fileCfg.storageBucket || '';
+  const messagingSenderId =
+    pick('VITE_FIREBASE_MESSAGING_SENDER_ID', 'FIREBASE_MESSAGING_SENDER_ID') || fileCfg.messagingSenderId || '';
+  const appId = pick('VITE_FIREBASE_APP_ID', 'FIREBASE_APP_ID') || fileCfg.appId || '';
+  const firestoreDatabaseId =
+    pick('VITE_FIREBASE_DATABASE_ID', 'FIREBASE_DATABASE_ID', 'FIRESTORE_DATABASE_ID') ||
+    fileCfg.firestoreDatabaseId ||
+    '';
+
+  const configured = Boolean(apiKey && projectId && authDomain);
+  return {
+    configured,
+    config: configured
+      ? {
+          apiKey,
+          authDomain,
+          projectId,
+          storageBucket,
+          messagingSenderId,
+          appId,
+          ...(firestoreDatabaseId ? { firestoreDatabaseId } : {}),
+        }
+      : null,
+  };
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '6mb' }));
 
   // =========================================================================
-  // 1. Mercado & Renda Fixa
+  // 1. Health, Runtime Config & Mercado / Renda Fixa
   // =========================================================================
   app.get('/api/health', (_req, res) => {
+    const fb = readRuntimeFirebaseConfig();
     res.json({
       status: 'ok',
       service: 'InvestDash API',
       version: '2.0.0',
       aiConfigured: Boolean(process.env.GEMINI_API_KEY),
       aiModel: process.env.GEMINI_MODEL || 'gemini-4-hydrogen',
+      firebaseConfigured: fb.configured,
       timestamp: new Date().toISOString(),
     });
+  });
+
+  app.get('/api/config/firebase', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.json(readRuntimeFirebaseConfig());
   });
 
   app.get('/api/search', async (req, res) => {

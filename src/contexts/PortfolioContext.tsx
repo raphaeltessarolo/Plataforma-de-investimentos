@@ -7,14 +7,17 @@ import {
   getDocs,
   setDoc,
 } from 'firebase/firestore';
-import { db, isFirebaseConfigured } from '../lib/firebase';
+import { db } from '../lib/firebase';
 import { useAuth } from './AuthContext';
 import { useQuotes } from './QuotesContext';
 import {
   Asset,
+  AssetCategory,
+  AssetCurrency,
   Broker,
   ConsolidatedPosition,
   Dividend,
+  DividendType,
   EmergencyExpense,
   FundamentalWatchItem,
   PlannedIncome,
@@ -38,8 +41,85 @@ import { inferAssetSector } from '../utils/sectorCatalog';
 
 const LOCAL_STORE_PREFIX = 'investdash_portfolio_v2_';
 
+export interface FirestoreSyncStats {
+  source: 'firestore' | 'demo-local';
+  assets: number;
+  transactions: number;
+  brokers: number;
+  dividends: number;
+  emergencyExpenses: number;
+  plannedIncomes: number;
+  fundamentals: number;
+  lastLoadedAt: string | null;
+}
+
+function normalizeAssetDoc(id: string, raw: any): Asset {
+  const ticker = String(raw.ticker || raw.symbol || id).trim().toUpperCase();
+  const category = (raw.category || 'Ações') as AssetCategory;
+  const currency = (raw.currency === 'USD' ? 'USD' : 'BRL') as AssetCurrency;
+  return {
+    id,
+    ticker,
+    name: String(raw.name || ticker),
+    type: String(raw.type || category),
+    category,
+    sector: inferAssetSector(ticker, category, raw.sector),
+    isEmergencyReserve: Boolean(raw.isEmergencyReserve ?? raw.is_emergency_reserve ?? category === 'Reserva de Emergência'),
+    currency,
+    currentPrice: Number(raw.currentPrice ?? raw.current_price ?? raw.price ?? 0) || 0,
+    ceilingPrice:
+      raw.ceilingPrice !== undefined || raw.ceiling_price !== undefined
+        ? Number(raw.ceilingPrice ?? raw.ceiling_price) || undefined
+        : undefined,
+    indexer: raw.indexer || undefined,
+    indexerRate:
+      raw.indexerRate !== undefined || raw.indexer_rate !== undefined
+        ? Number(raw.indexerRate ?? raw.indexer_rate)
+        : undefined,
+    issueDate: raw.issueDate ?? raw.issue_date ?? undefined,
+    maturityDate: raw.maturityDate ?? raw.maturity_date ?? undefined,
+    taxExempt: raw.taxExempt ?? raw.tax_exempt ?? undefined,
+    institution: raw.institution ?? undefined,
+    tesouroTitle: raw.tesouroTitle ?? raw.tesouro_title ?? undefined,
+    createdAt: raw.createdAt ?? raw.created_at ?? undefined,
+  };
+}
+
+function normalizeTxDoc(id: string, raw: any): Transaction {
+  const rawType = String(raw.type || 'buy').toLowerCase();
+  return {
+    id,
+    date: String(raw.date || new Date().toISOString().slice(0, 10)).slice(0, 10),
+    asset_id: String(raw.asset_id ?? raw.assetId ?? ''),
+    broker_id: String(raw.broker_id ?? raw.brokerId ?? ''),
+    type: rawType === 'sell' || rawType.includes('vend') ? 'sell' : 'buy',
+    quantity: Number(raw.quantity ?? raw.qty ?? 0) || 0,
+    price: Number(raw.price ?? raw.unitPrice ?? 0) || 0,
+    costs: Number(raw.costs ?? raw.fees ?? raw.tax ?? 0) || 0,
+  };
+}
+
+function normalizeDividendDoc(id: string, raw: any): Dividend {
+  const rawType = String(raw.type || 'Dividendo');
+  const dType: DividendType = rawType.toUpperCase().includes('JCP')
+    ? 'JCP'
+    : rawType.toLowerCase().includes('rend')
+    ? 'Rendimento'
+    : 'Dividendo';
+  return {
+    id,
+    asset_id: String(raw.asset_id ?? raw.assetId ?? ''),
+    date: String(raw.date || new Date().toISOString().slice(0, 10)).slice(0, 10),
+    type: dType,
+    value: Number(raw.value ?? raw.amount ?? raw.total ?? 0) || 0,
+  };
+}
+
 interface PortfolioContextValue {
   loading: boolean;
+  firestoreError: string | null;
+  syncStats: FirestoreSyncStats;
+  reloadPortfolio: () => void;
   assets: Asset[];
   transactions: Transaction[];
   brokers: Broker[];
@@ -81,10 +161,24 @@ interface PortfolioContextValue {
 const PortfolioContext = createContext<PortfolioContextValue | null>(null);
 
 export function PortfolioProvider({ children }: { children: React.ReactNode }) {
-  const { user } = useAuth();
+  const { user, isFirebaseEnabled } = useAuth();
   const { quotes, usdBrl, fixedIncomeRates, refreshQuotes } = useQuotes();
 
   const [loading, setLoading] = useState(true);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [firestoreError, setFirestoreError] = useState<string | null>(null);
+  const [syncStats, setSyncStats] = useState<FirestoreSyncStats>({
+    source: 'demo-local',
+    assets: 0,
+    transactions: 0,
+    brokers: 0,
+    dividends: 0,
+    emergencyExpenses: 0,
+    plannedIncomes: 0,
+    fundamentals: 0,
+    lastLoadedAt: null,
+  });
+
   const [assets, setAssets] = useState<Asset[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [brokers, setBrokers] = useState<Broker[]>([]);
@@ -95,7 +189,7 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
 
   const initialQuotesLoaded = useRef(false);
-  const useFirestore = Boolean(isFirebaseConfigured && db && user && !user.isDemo);
+  const useFirestore = Boolean(isFirebaseEnabled && db && user && !user.isDemo);
 
   const storageKey = `${LOCAL_STORE_PREFIX}${user?.uid || 'anon'}`;
 
@@ -128,8 +222,11 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
     }
 
     let cancelled = false;
+    initialQuotesLoaded.current = false;
+
     const load = async () => {
       setLoading(true);
+      setFirestoreError(null);
       try {
         if (useFirestore && db) {
           const userCol = (name: string) => collection(db!, 'users', user.uid, name);
@@ -144,20 +241,78 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
             getDoc(doc(db!, 'users', user.uid, 'settings', 'general')),
           ]);
 
-          const loadedAssets = aSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) })) as Asset[];
-          const loadedTxs = tSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) })) as Transaction[];
-          const loadedDivs = dSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) })) as Dividend[];
+          const loadedAssets = aSnap.docs.map((d) => normalizeAssetDoc(d.id, d.data()));
+          const loadedTxs = tSnap.docs.map((d) => normalizeTxDoc(d.id, d.data()));
+          const loadedDivs = dSnap.docs.map((d) => normalizeDividendDoc(d.id, d.data()));
+          const loadedBrokers = bSnap.docs.map((d) => ({ id: d.id, name: String((d.data() as any).name || d.id) })) as Broker[];
+          const loadedExp = eSnap.docs.map((d) => {
+            const data: any = d.data();
+            return {
+              id: d.id,
+              description: String(data.description || ''),
+              value: Number(data.value ?? data.amount ?? 0) || 0,
+              date: String(data.date || '').slice(0, 10),
+              paid: Boolean(data.paid),
+            };
+          }) as EmergencyExpense[];
+          const loadedInc = iSnap.docs.map((d) => {
+            const data: any = d.data();
+            return {
+              id: d.id,
+              description: String(data.description || ''),
+              value: Number(data.value ?? data.amount ?? 0) || 0,
+              date: String(data.date || '').slice(0, 10),
+              received: Boolean(data.received),
+            };
+          }) as PlannedIncome[];
+          const loadedFund = fSnap.docs.map((d) => {
+            const data: any = d.data();
+            return {
+              id: d.id,
+              ticker: String(data.ticker || d.id).toUpperCase(),
+              createdAt: String(data.createdAt || new Date().toISOString()),
+            };
+          }) as FundamentalWatchItem[];
+
+          let loadedSettingsData: any = sSnap.exists() ? sSnap.data() : null;
+          if (!loadedSettingsData) {
+            const allSettings = await getDocs(userCol('settings'));
+            if (!allSettings.empty) loadedSettingsData = allSettings.docs[0].data();
+          }
+
           const consolidated = runAssetConsolidation(loadedAssets, loadedTxs, loadedDivs);
 
           if (!cancelled) {
             setAssets(consolidated.assets);
             setTransactions(consolidated.transactions);
-            setBrokers(bSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) })) as Broker[]);
+            setBrokers(loadedBrokers);
             setDividends(consolidated.dividends);
-            setEmergencyExpenses(eSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) })) as EmergencyExpense[]);
-            setPlannedIncomes(iSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) })) as PlannedIncome[]);
-            setFundamentalsWatchlist(fSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) })) as FundamentalWatchItem[]);
-            setSettings(sSnap.exists() ? { ...DEFAULT_SETTINGS, ...(sSnap.data() as any) } : DEFAULT_SETTINGS);
+            setEmergencyExpenses(loadedExp);
+            setPlannedIncomes(loadedInc);
+            setFundamentalsWatchlist(loadedFund);
+            setSettings(
+              loadedSettingsData
+                ? {
+                    ...DEFAULT_SETTINGS,
+                    ...loadedSettingsData,
+                    targets: {
+                      ...DEFAULT_SETTINGS.targets,
+                      ...(loadedSettingsData.targets || {}),
+                    },
+                  }
+                : DEFAULT_SETTINGS
+            );
+            setSyncStats({
+              source: 'firestore',
+              assets: consolidated.assets.length,
+              transactions: consolidated.transactions.length,
+              brokers: loadedBrokers.length,
+              dividends: consolidated.dividends.length,
+              emergencyExpenses: loadedExp.length,
+              plannedIncomes: loadedInc.length,
+              fundamentals: loadedFund.length,
+              lastLoadedAt: new Date().toISOString(),
+            });
           }
         } else {
           const raw = localStorage.getItem(storageKey);
@@ -184,6 +339,32 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
             setPlannedIncomes(parsed?.plannedIncomes || SAMPLE_PLANNED_INCOMES);
             setFundamentalsWatchlist(parsed?.fundamentalsWatchlist || SAMPLE_FUNDAMENTALS);
             setSettings(parsed?.settings ? { ...DEFAULT_SETTINGS, ...parsed.settings } : DEFAULT_SETTINGS);
+            setSyncStats({
+              source: 'demo-local',
+              assets: consolidated.assets.length,
+              transactions: consolidated.transactions.length,
+              brokers: (parsed?.brokers || SAMPLE_BROKERS).length,
+              dividends: consolidated.dividends.length,
+              emergencyExpenses: (parsed?.emergencyExpenses || SAMPLE_EMERGENCY_EXPENSES).length,
+              plannedIncomes: (parsed?.plannedIncomes || SAMPLE_PLANNED_INCOMES).length,
+              fundamentals: (parsed?.fundamentalsWatchlist || SAMPLE_FUNDAMENTALS).length,
+              lastLoadedAt: new Date().toISOString(),
+            });
+          }
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          const code = String(err?.code || '');
+          if (code.includes('permission-denied')) {
+            setFirestoreError(
+              'Permissão negada ao ler o Cloud Firestore. Verifique as regras de segurança (isOwner(userId)) ou se o Database ID do projeto está correto.'
+            );
+          } else if (code.includes('not-found')) {
+            setFirestoreError(
+              'Banco Cloud Firestore não encontrado. Verifique se o Database ID (ex: "(default)" ou o ID nomeado do AI Studio) está preenchido corretamente.'
+            );
+          } else {
+            setFirestoreError(`Erro ao carregar dados do Firestore: ${err?.message || 'falha de conexão'}`);
           }
         }
       } finally {
@@ -195,7 +376,7 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [user, useFirestore, storageKey]);
+  }, [user, useFirestore, storageKey, reloadTick]);
 
   // Persist local changes when in Demo/Local mode
   useEffect(() => {
@@ -520,6 +701,9 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
     <PortfolioContext.Provider
       value={{
         loading,
+        firestoreError,
+        syncStats,
+        reloadPortfolio: () => setReloadTick((t) => t + 1),
         assets,
         transactions,
         brokers,

@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { collection, deleteDoc, doc, getDocs, setDoc } from 'firebase/firestore';
-import { db, isFirebaseConfigured } from '../lib/firebase';
+import { db } from '../lib/firebase';
 import { useAuth } from './AuthContext';
 import { usePortfolio } from './PortfolioContext';
 import { useUI } from './UIContext';
@@ -58,7 +58,7 @@ function createEmptySession(): ChatSession {
 }
 
 export function ChatbotProvider({ children }: { children: React.ReactNode }) {
-  const { user } = useAuth();
+  const { user, isFirebaseEnabled } = useAuth();
   const { activePage, notify } = useUI();
   const { buildAIPortfolioPayload } = usePortfolio();
 
@@ -69,7 +69,7 @@ export function ChatbotProvider({ children }: { children: React.ReactNode }) {
   const [extraScreenData, setExtraScreenData] = useState<{ summary?: string; data?: Record<string, unknown> }>({});
   const abortRef = useRef<AbortController | null>(null);
 
-  const useFirestore = Boolean(isFirebaseConfigured && db && user && !user.isDemo);
+  const useFirestore = Boolean(isFirebaseEnabled && db && user && !user.isDemo);
   const storageKey = `${SESSIONS_STORAGE_PREFIX}${user?.uid || 'anon'}`;
 
   // Reset screen-specific detail when navigating between pages

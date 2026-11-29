@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
 import * as XLSX from 'xlsx';
-import { Download, Upload, RefreshCw, Database, DollarSign, RotateCcw } from 'lucide-react';
+import { Download, Upload, RefreshCw, Database, DollarSign, RotateCcw, Flame, LogIn } from 'lucide-react';
 import { usePortfolio } from '../contexts/PortfolioContext';
 import { useQuotes } from '../contexts/QuotesContext';
 import { useUI } from '../contexts/UIContext';
+import { useAuth } from '../contexts/AuthContext';
 
 export function SettingsPage() {
   const {
@@ -16,12 +17,24 @@ export function SettingsPage() {
     fundamentalsWatchlist,
     settings,
     effectiveExchangeRate,
+    syncStats,
+    firestoreError,
+    reloadPortfolio,
     updateSettings,
     restoreBackup,
     resetDemoData,
   } = usePortfolio();
   const { usdBrl } = useQuotes();
   const { syncPWAVersion, notify } = useUI();
+  const {
+    user,
+    isFirebaseEnabled,
+    firebaseConfig,
+    firebaseSource,
+    signInWithGoogle,
+    setFirebaseModalOpen,
+    disconnectCustomFirebase,
+  } = useAuth();
 
   const [manualFx, setManualFx] = useState(String(settings.exchangeRate || 5.75));
 
@@ -79,8 +92,104 @@ export function SettingsPage() {
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-slate-900">Configurações & Backup</h1>
         <p className="mt-0.5 text-xs text-slate-500">
-          Taxa de câmbio USD/BRL, exportação completa em Excel (.xlsx) e JSON, restauração e gerenciamento PWA
+          Conexão Firebase / Google, taxa de câmbio USD/BRL, exportação completa em Excel (.xlsx) e JSON e gerenciamento PWA
         </p>
+      </div>
+
+      {/* Firebase Connection & Firestore Diagnostics */}
+      <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-2xs space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+            <Flame className="h-4 w-4 text-amber-600" />
+            Conexão Firebase & Cloud Firestore
+          </div>
+          <span
+            className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+              syncStats.source === 'firestore'
+                ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                : 'bg-amber-50 text-amber-800 ring-1 ring-amber-200'
+            }`}
+          >
+            {syncStats.source === 'firestore' ? 'Sincronizado com Cloud Firestore' : 'Modo Demonstração Local'}
+          </span>
+        </div>
+
+        <div className="grid gap-3 rounded-xl border border-slate-100 bg-slate-50 p-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
+          <div>
+            <div className="text-[10px] font-semibold uppercase text-slate-500">Projeto Firebase</div>
+            <div className="mt-0.5 font-mono-num font-bold text-slate-900">
+              {firebaseConfig?.projectId || 'Não configurado'}
+            </div>
+            <div className="text-[10px] text-slate-500">Origem: {firebaseSource}</div>
+          </div>
+          <div>
+            <div className="text-[10px] font-semibold uppercase text-slate-500">Database ID</div>
+            <div className="mt-0.5 font-mono-num font-bold text-slate-900">
+              {firebaseConfig?.firestoreDatabaseId || '(default)'}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] font-semibold uppercase text-slate-500">Usuário / UID</div>
+            <div className="mt-0.5 truncate font-mono-num font-semibold text-slate-900">{user?.email || '—'}</div>
+            <div className="truncate font-mono-num text-[10px] text-slate-500">{user?.uid || '—'}</div>
+          </div>
+          <div>
+            <div className="text-[10px] font-semibold uppercase text-slate-500">Documentos Carregados</div>
+            <div className="mt-0.5 font-mono-num text-[11px] font-semibold text-slate-800">
+              {syncStats.assets} ativos · {syncStats.transactions} tx · {syncStats.dividends} div · {syncStats.brokers} corr.
+            </div>
+          </div>
+        </div>
+
+        {firestoreError && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800">
+            {firestoreError}
+          </div>
+        )}
+
+        <div className="flex flex-wrap gap-2.5">
+          <button
+            type="button"
+            onClick={() => setFirebaseModalOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-700"
+          >
+            <Flame className="h-3.5 w-3.5 text-amber-400" />
+            {isFirebaseEnabled ? 'Editar / Trocar Config Firebase' : 'Conectar meu Firebase'}
+          </button>
+
+          {isFirebaseEnabled && user?.isDemo && (
+            <button
+              type="button"
+              onClick={signInWithGoogle}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-700"
+            >
+              <LogIn className="h-3.5 w-3.5" /> Entrar com Google
+            </button>
+          )}
+
+          {syncStats.source === 'firestore' && (
+            <button
+              type="button"
+              onClick={() => {
+                reloadPortfolio();
+                notify('Recarregando coleções do Cloud Firestore...', 'info');
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5 text-teal-600" /> Recarregar do Firestore
+            </button>
+          )}
+
+          {firebaseSource === 'local' && (
+            <button
+              type="button"
+              onClick={disconnectCustomFirebase}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-xs font-semibold text-red-700 hover:bg-red-100"
+            >
+              Desconectar Config Local
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Exchange Rate */}

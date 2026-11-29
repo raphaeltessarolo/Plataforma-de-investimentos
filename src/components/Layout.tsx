@@ -23,6 +23,7 @@ import {
   CheckCircle2,
   AlertCircle,
   Info,
+  Flame,
 } from 'lucide-react';
 import { AppPageId } from '../types';
 import { useUI } from '../contexts/UIContext';
@@ -30,6 +31,7 @@ import { useQuotes } from '../contexts/QuotesContext';
 import { usePortfolio } from '../contexts/PortfolioContext';
 import { useAuth } from '../contexts/AuthContext';
 import { GlobalChatbotWidget } from './GlobalChatbotWidget';
+import { FirebaseConnectModal } from './FirebaseConnectModal';
 
 interface NavGroup {
   label: string;
@@ -85,8 +87,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
     notify,
   } = useUI();
   const { status, loading: quotesLoading, lastUpdated, usdBrl, fixedIncomeRates, refreshQuotes } = useQuotes();
-  const { assets } = usePortfolio();
-  const { user, logout } = useAuth();
+  const { assets, firestoreError, reloadPortfolio } = usePortfolio();
+  const { user, logout, isFirebaseEnabled, setFirebaseModalOpen, signInWithGoogle } = useAuth();
 
   const handleRefreshQuotes = async () => {
     await refreshQuotes(
@@ -282,6 +284,69 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
+        {/* Demo Mode / Firestore Diagnostic Banner */}
+        {user?.isDemo && (
+          <div className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-950 sm:px-6">
+            <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Flame className="h-4 w-4 shrink-0 text-amber-600" />
+                <span>
+                  <strong>Modo Demonstração (dados simulados):</strong>{' '}
+                  {isFirebaseEnabled
+                    ? 'Firebase configurado — entre com sua conta Google para carregar sua carteira real.'
+                    : 'Conecte seu projeto Firebase (ou adicione as variáveis VITE_FIREBASE_* no Render) para puxar sua base real.'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {isFirebaseEnabled ? (
+                  <button
+                    type="button"
+                    onClick={signInWithGoogle}
+                    className="rounded-md bg-slate-900 px-3 py-1 text-[11px] font-semibold text-white hover:bg-teal-700"
+                  >
+                    Entrar com Google
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setFirebaseModalOpen(true)}
+                    className="rounded-md bg-amber-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-amber-700"
+                  >
+                    Conectar meu Firebase
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {firestoreError && (
+          <div className="border-b border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-900 sm:px-6">
+            <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 text-red-600" />
+                <span>{firestoreError}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={reloadPortfolio}
+                  className="rounded-md bg-red-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-red-700"
+                >
+                  Tentar novamente
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFirebaseModalOpen(true)}
+                  className="rounded-md border border-red-300 bg-white px-3 py-1 text-[11px] font-semibold text-red-800 hover:bg-red-50"
+                >
+                  Revisar config Firebase
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Page body */}
         <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 lg:px-8">
           {children}
@@ -315,6 +380,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
       {/* NEW: Global Persistent Financial Chatbot Widget */}
       <GlobalChatbotWidget />
+      <FirebaseConnectModal />
     </div>
   );
 }
