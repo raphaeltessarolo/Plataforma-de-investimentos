@@ -94,13 +94,18 @@ export function computeConsolidatedPositions(params: {
     const avgPrice = qty > 0 ? totalCost / qty : 0;
     const fx = asset.currency === 'USD' ? exchangeRate : 1;
 
-    // Determine live or theoretical current price
+    // Determine live or theoretical current price (never allow 0 to mask a positive avgPrice)
     const quote = quotes[asset.ticker.toUpperCase()];
     const isFixedIncome =
       asset.category === 'Renda Fixa' ||
       (asset.category === 'Reserva de Emergência' && Boolean(asset.indexer));
 
-    let currentPriceOriginal = quote?.price ?? asset.currentPrice ?? avgPrice;
+    let currentPriceOriginal =
+      quote?.price && quote.price > 0
+        ? quote.price
+        : asset.currentPrice && asset.currentPrice > 0
+        ? asset.currentPrice
+        : avgPrice;
     let currentValueOriginal = qty * currentPriceOriginal;
     let fixedIncomeGrossBRL: number | undefined;
     let fixedIncomeNetBRL: number | undefined;

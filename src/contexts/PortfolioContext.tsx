@@ -50,31 +50,58 @@ export interface FirestoreSyncStats {
   emergencyExpenses: number;
   plannedIncomes: number;
   fundamentals: number;
+  synthesizedAssets?: number;
+  sampleTxKeys?: string[];
+  sampleAssetKeys?: string[];
   lastLoadedAt: string | null;
 }
 
-function normalizeAssetDoc(id: string, raw: any): Asset {
-  const ticker = String(raw.ticker || raw.symbol || id).trim().toUpperCase();
-  const category = (raw.category || 'Ações') as AssetCategory;
-  const currency = (raw.currency === 'USD' ? 'USD' : 'BRL') as AssetCurrency;
-  return {
-    id,
+function parseLocalizedNumber(val: any): number {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+  if (typeof val === 'string') {
+    const cleaned = val.trim().replace(/[R$\s]/g, '');
+    // Handle Brazilian format "1.234,56" vs US "1234.56"
+    const normalized =
+      cleaned.includes(',') && cleaned.includes('.')
+        ? cleaned.replace(/\./g, '').replace(',', '.')
+        : cleaned.includes(',')
+        ? cleaned.replace(',', '.')
+        : cleaned;
+    const n = Number(normalized);
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
+}
+
+function normalizeAssetDoc(docId: string, raw: any): { asset: Asset; aliasKeys: string[] } {
+  const ticker = String(raw.ticker || raw.symbol || raw.code || raw.codigo || raw.name || docId)
+    .trim()
+    .toUpperCase();
+  const category = (raw.category || raw.categoria || 'Ações') as AssetCategory;
+  const currency = (String(raw.currency || raw.moeda || 'BRL').toUpperCase() === 'USD'
+    ? 'USD'
+    : 'BRL') as AssetCurrency;
+
+  const asset: Asset = {
+    id: docId,
     ticker,
-    name: String(raw.name || ticker),
-    type: String(raw.type || category),
+    name: String(raw.name || raw.nome || ticker),
+    type: String(raw.type || raw.tipo || category),
     category,
-    sector: inferAssetSector(ticker, category, raw.sector),
-    isEmergencyReserve: Boolean(raw.isEmergencyReserve ?? raw.is_emergency_reserve ?? category === 'Reserva de Emergência'),
+    sector: inferAssetSector(ticker, category, raw.sector || raw.setor),
+    isEmergencyReserve: Boolean(
+      raw.isEmergencyReserve ?? raw.is_emergency_reserve ?? category === 'Reserva de Emergência'
+    ),
     currency,
-    currentPrice: Number(raw.currentPrice ?? raw.current_price ?? raw.price ?? 0) || 0,
+    currentPrice: parseLocalizedNumber(raw.currentPrice ?? raw.current_price ?? raw.price ?? raw.preco ?? 0),
     ceilingPrice:
       raw.ceilingPrice !== undefined || raw.ceiling_price !== undefined
-        ? Number(raw.ceilingPrice ?? raw.ceiling_price) || undefined
+        ? parseLocalizedNumber(raw.ceilingPrice ?? raw.ceiling_price) || undefined
         : undefined,
     indexer: raw.indexer || undefined,
     indexerRate:
       raw.indexerRate !== undefined || raw.indexer_rate !== undefined
-        ? Number(raw.indexerRate ?? raw.indexer_rate)
+        ? parseLocalizedNumber(raw.indexerRate ?? raw.indexer_rate)
         : undefined,
     issueDate: raw.issueDate ?? raw.issue_date ?? undefined,
     maturityDate: raw.maturityDate ?? raw.maturity_date ?? undefined,
@@ -83,35 +110,92 @@ function normalizeAssetDoc(id: string, raw: any): Asset {
     tesouroTitle: raw.tesouroTitle ?? raw.tesouro_title ?? undefined,
     createdAt: raw.createdAt ?? raw.created_at ?? undefined,
   };
+
+  const aliasKeys = [
+    docId,
+    raw.id !== undefined && raw.id !== null ? String(raw.id) : '',
+    raw.asset_id !== undefined && raw.asset_id !== null ? String(raw.asset_id) : '',
+    raw.sqliteId !== undefined && raw.sqliteId !== null ? String(raw.sqliteId) : '',
+    ticker,
+    ticker.replace(/\.SA$/, ''),
+  ].filter(Boolean);
+
+  return { asset, aliasKeys };
 }
 
-function normalizeTxDoc(id: string, raw: any): Transaction {
-  const rawType = String(raw.type || 'buy').toLowerCase();
+function normalizeDateField(rawDate: any): string {
+  if (!rawDate) return new Date().toISOString().slice(0, 10);
+  if (typeof rawDate === 'object' && typeof rawDate.toDate === 'function') {
+    return rawDate.toDate().toISOString().slice(0, 10);
+  }
+  const str = String(rawDate).trim();
+  if (/^\d{2}\/\d{2}\/\d{4}$/.test(str)) {
+    const [d, m, y] = str.split('/');
+    return `${y}-${m}-${d}`;
+  }
+  return str.slice(0, 10);
+}
+
+function normalizeTxDoc(
+  id: string,
+  raw: any,
+  assetLookup: Map<string, string>,
+  brokerLookup: Map<string, string>
+): { tx: Transaction; rawTickerHint?: string; rawNameHint?: string; rawCategoryHint?: AssetCategory } {
+  const rawType = String(raw.type ?? raw.tipo ?? raw.operation ?? 'buy').toLowerCase();
+  const rawAssetRef = raw.asset_id ?? raw.assetId ?? raw.asset ?? raw.ativo_id ?? raw.ticker ?? raw.symbol ?? '';
+  const refStr = String(rawAssetRef).trim();
+  const refUpper = refStr.toUpperCase();
+  const resolvedAssetId =
+    assetLookup.get(refStr) ||
+    assetLookup.get(refUpper) ||
+    assetLookup.get(refUpper.replace(/\.SA$/, '')) ||
+    (raw.ticker ? assetLookup.get(String(raw.ticker).trim().toUpperCase()) : undefined) ||
+    refStr ||
+    `unknown_${id}`;
+
+  const rawBrokerRef = String(raw.broker_id ?? raw.brokerId ?? raw.broker ?? raw.corretora_id ?? '').trim();
+  const resolvedBrokerId =
+    brokerLookup.get(rawBrokerRef) || brokerLookup.get(rawBrokerRef.toLowerCase()) || rawBrokerRef;
+
+  const isSell = rawType === 'sell' || rawType.includes('vend') || rawType === 'v' || rawType === 'resgate';
+
   return {
-    id,
-    date: String(raw.date || new Date().toISOString().slice(0, 10)).slice(0, 10),
-    asset_id: String(raw.asset_id ?? raw.assetId ?? ''),
-    broker_id: String(raw.broker_id ?? raw.brokerId ?? ''),
-    type: rawType === 'sell' || rawType.includes('vend') ? 'sell' : 'buy',
-    quantity: Number(raw.quantity ?? raw.qty ?? 0) || 0,
-    price: Number(raw.price ?? raw.unitPrice ?? 0) || 0,
-    costs: Number(raw.costs ?? raw.fees ?? raw.tax ?? 0) || 0,
+    tx: {
+      id,
+      date: normalizeDateField(raw.date ?? raw.data ?? raw.createdAt),
+      asset_id: resolvedAssetId,
+      broker_id: resolvedBrokerId,
+      type: isSell ? 'sell' : 'buy',
+      quantity: parseLocalizedNumber(raw.quantity ?? raw.qty ?? raw.quantidade ?? raw.qtd ?? 0),
+      price: parseLocalizedNumber(raw.price ?? raw.unitPrice ?? raw.preco ?? raw.valorUnitario ?? 0),
+      costs: parseLocalizedNumber(raw.costs ?? raw.fees ?? raw.tax ?? raw.custos ?? raw.taxas ?? 0),
+    },
+    rawTickerHint: raw.ticker || raw.symbol || raw.ativo || (refUpper && !/^\d+$/.test(refUpper) ? refUpper : undefined),
+    rawNameHint: raw.assetName || raw.asset_name || raw.nome,
+    rawCategoryHint: (raw.category || raw.categoria) as AssetCategory | undefined,
   };
 }
 
-function normalizeDividendDoc(id: string, raw: any): Dividend {
-  const rawType = String(raw.type || 'Dividendo');
+function normalizeDividendDoc(id: string, raw: any, assetLookup: Map<string, string>): Dividend {
+  const rawType = String(raw.type ?? raw.tipo ?? 'Dividendo');
   const dType: DividendType = rawType.toUpperCase().includes('JCP')
     ? 'JCP'
     : rawType.toLowerCase().includes('rend')
     ? 'Rendimento'
     : 'Dividendo';
+  const rawAssetRef = String(raw.asset_id ?? raw.assetId ?? raw.ticker ?? '').trim();
+  const resolvedAssetId =
+    assetLookup.get(rawAssetRef) ||
+    assetLookup.get(rawAssetRef.toUpperCase()) ||
+    rawAssetRef;
+
   return {
     id,
-    asset_id: String(raw.asset_id ?? raw.assetId ?? ''),
-    date: String(raw.date || new Date().toISOString().slice(0, 10)).slice(0, 10),
+    asset_id: resolvedAssetId,
+    date: normalizeDateField(raw.date ?? raw.data),
     type: dType,
-    value: Number(raw.value ?? raw.amount ?? raw.total ?? 0) || 0,
+    value: parseLocalizedNumber(raw.value ?? raw.amount ?? raw.total ?? raw.valor ?? 0),
   };
 }
 
@@ -273,21 +357,73 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
             safeGetSettingsGeneral(),
           ]);
 
-          const loadedAssets = aSnap ? aSnap.docs.map((d) => normalizeAssetDoc(d.id, d.data())) : [];
-          const loadedTxs = tSnap ? tSnap.docs.map((d) => normalizeTxDoc(d.id, d.data())) : [];
-          const loadedDivs = dSnap ? dSnap.docs.map((d) => normalizeDividendDoc(d.id, d.data())) : [];
-          const loadedBrokers = bSnap
-            ? (bSnap.docs.map((d) => ({ id: d.id, name: String((d.data() as any).name || d.id) })) as Broker[])
+          const parsedAssets = aSnap ? aSnap.docs.map((d) => normalizeAssetDoc(d.id, d.data())) : [];
+          const loadedAssets: Asset[] = parsedAssets.map((p) => p.asset);
+          const assetLookup = new Map<string, string>();
+          for (const p of parsedAssets) {
+            for (const key of p.aliasKeys) {
+              if (!assetLookup.has(key)) assetLookup.set(key, p.asset.id);
+            }
+          }
+
+          const brokerLookup = new Map<string, string>();
+          const loadedBrokers: Broker[] = bSnap
+            ? bSnap.docs.map((d) => {
+                const raw: any = d.data();
+                const name = String(raw.name || raw.nome || d.id);
+                brokerLookup.set(d.id, d.id);
+                if (raw.id !== undefined && raw.id !== null) brokerLookup.set(String(raw.id), d.id);
+                brokerLookup.set(name.toLowerCase(), d.id);
+                return { id: d.id, name };
+              })
             : [];
+
+          const parsedTxs = tSnap
+            ? tSnap.docs.map((d) => normalizeTxDoc(d.id, d.data(), assetLookup, brokerLookup))
+            : [];
+          const loadedTxs: Transaction[] = parsedTxs.map((p) => p.tx);
+
+          // Auto-recover assets for any orphan transactions so invested capital never disappears
+          const existingAssetIds = new Set(loadedAssets.map((a) => a.id));
+          let synthesizedAssets = 0;
+          for (const item of parsedTxs) {
+            const aid = item.tx.asset_id;
+            if (!existingAssetIds.has(aid)) {
+              const ticker = (item.rawTickerHint || aid).trim().toUpperCase();
+              const cat: AssetCategory =
+                item.rawCategoryHint ||
+                (ticker.endsWith('11') ? 'FIIs' : ticker.includes('TESOURO') || ticker.includes('CDB') ? 'Renda Fixa' : 'Ações');
+              loadedAssets.push({
+                id: aid,
+                ticker,
+                name: item.rawNameHint || ticker,
+                type: cat,
+                category: cat,
+                sector: inferAssetSector(ticker, cat),
+                isEmergencyReserve: cat === 'Reserva de Emergência',
+                currency: 'BRL',
+                currentPrice: item.tx.price || 0,
+              });
+              existingAssetIds.add(aid);
+              assetLookup.set(aid, aid);
+              assetLookup.set(ticker, aid);
+              synthesizedAssets += 1;
+            }
+          }
+
+          const loadedDivs = dSnap
+            ? dSnap.docs.map((d) => normalizeDividendDoc(d.id, d.data(), assetLookup))
+            : [];
+
           const loadedExp = eSnap
             ? (eSnap.docs.map((d) => {
                 const data: any = d.data();
                 return {
                   id: d.id,
-                  description: String(data.description || ''),
-                  value: Number(data.value ?? data.amount ?? 0) || 0,
-                  date: String(data.date || '').slice(0, 10),
-                  paid: Boolean(data.paid),
+                  description: String(data.description || data.descricao || ''),
+                  value: parseLocalizedNumber(data.value ?? data.amount ?? data.valor ?? 0),
+                  date: normalizeDateField(data.date ?? data.data),
+                  paid: Boolean(data.paid ?? data.pago),
                 };
               }) as EmergencyExpense[])
             : [];
@@ -296,10 +432,10 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
                 const data: any = d.data();
                 return {
                   id: d.id,
-                  description: String(data.description || ''),
-                  value: Number(data.value ?? data.amount ?? 0) || 0,
-                  date: String(data.date || '').slice(0, 10),
-                  received: Boolean(data.received),
+                  description: String(data.description || data.descricao || ''),
+                  value: parseLocalizedNumber(data.value ?? data.amount ?? data.valor ?? 0),
+                  date: normalizeDateField(data.date ?? data.data),
+                  received: Boolean(data.received ?? data.recebido),
                 };
               }) as PlannedIncome[])
             : [];
@@ -325,6 +461,9 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
           }
 
           const consolidated = runAssetConsolidation(loadedAssets, loadedTxs, loadedDivs);
+
+          const sampleAssetKeys = aSnap && !aSnap.empty ? Object.keys(aSnap.docs[0].data()) : [];
+          const sampleTxKeys = tSnap && !tSnap.empty ? Object.keys(tSnap.docs[0].data()) : [];
 
           if (!cancelled) {
             setAssets(consolidated.assets);
@@ -355,6 +494,9 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
               emergencyExpenses: loadedExp.length,
               plannedIncomes: loadedInc.length,
               fundamentals: loadedFund.length,
+              synthesizedAssets,
+              sampleAssetKeys,
+              sampleTxKeys,
               lastLoadedAt: new Date().toISOString(),
             });
 

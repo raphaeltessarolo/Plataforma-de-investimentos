@@ -138,8 +138,20 @@ export function SettingsPage() {
             <div className="mt-0.5 font-mono-num text-[11px] font-semibold text-slate-800">
               {syncStats.assets} ativos · {syncStats.transactions} tx · {syncStats.dividends} div · {syncStats.brokers} corr.
             </div>
+            {Boolean(syncStats.synthesizedAssets) && (
+              <div className="text-[10px] text-teal-700">
+                +{syncStats.synthesizedAssets} recuperado(s) via transações
+              </div>
+            )}
           </div>
         </div>
+
+        {(syncStats.sampleAssetKeys?.length || syncStats.sampleTxKeys?.length) ? (
+          <div className="rounded-lg border border-slate-100 bg-slate-50/70 px-3 py-2 font-mono-num text-[10px] text-slate-500">
+            {syncStats.sampleAssetKeys?.length ? <div>Campos assets: {syncStats.sampleAssetKeys.join(', ')}</div> : null}
+            {syncStats.sampleTxKeys?.length ? <div>Campos transactions: {syncStats.sampleTxKeys.join(', ')}</div> : null}
+          </div>
+        ) : null}
 
         {firestoreError && (
           <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800">
