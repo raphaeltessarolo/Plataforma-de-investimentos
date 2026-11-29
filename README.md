@@ -28,6 +28,17 @@ npm run build
 npm start
 ```
 
+## Deploy Externo no Render (Acesso Remoto de Qualquer Dispositivo)
+
+O repositório inclui o blueprint [`render.yaml`](./render.yaml) configurado com `autoDeploy: true` na branch `main`:
+
+1. Acesse **Render → New → Blueprint** ou clique diretamente em:
+   `https://render.com/deploy?repo=https://github.com/raphaeltessarolo/Plataforma-de-investimentos`
+2. Conecte o repositório `raphaeltessarolo/Plataforma-de-investimentos`.
+3. Preencha as variáveis opcionais (`GEMINI_API_KEY` e `VITE_FIREBASE_*`) — se deixadas em branco, o app sobe em **Modo Demonstração Local**.
+4. Clique em **Apply**. A cada novo push na branch `main` do GitHub, o Render fará o deploy automático.
+
+
 ## Módulos & Evoluções
 
 1. **Dashboard Patrimonial** — Patrimônio consolidado (BRL + USD), rentabilidade TWR (30D, Mês, Ano, 12M, Global), toggle de proventos e distribuição por corretora.
