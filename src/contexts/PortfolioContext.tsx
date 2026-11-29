@@ -230,54 +230,98 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
       try {
         if (useFirestore && db) {
           const userCol = (name: string) => collection(db!, 'users', user.uid, name);
-          const [aSnap, tSnap, bSnap, dSnap, eSnap, iSnap, fSnap, sSnap] = await Promise.all([
-            getDocs(userCol('assets')),
-            getDocs(userCol('transactions')),
-            getDocs(userCol('brokers')),
-            getDocs(userCol('dividends')),
-            getDocs(userCol('emergency_expenses')),
-            getDocs(userCol('planned_incomes')),
-            getDocs(userCol('fundamentals')),
-            getDoc(doc(db!, 'users', user.uid, 'settings', 'general')),
+          const deniedCols: string[] = [];
+          const otherErrors: string[] = [];
+
+          const safeGetDocs = async (colName: string) => {
+            try {
+              return await getDocs(userCol(colName));
+            } catch (err: any) {
+              const code = String(err?.code || '');
+              if (code.includes('permission-denied')) {
+                deniedCols.push(colName);
+              } else {
+                otherErrors.push(`${colName}: ${err?.message || code}`);
+              }
+              return null;
+            }
+          };
+
+          const safeGetSettingsGeneral = async () => {
+            try {
+              const snap = await getDoc(doc(db!, 'users', user.uid, 'settings', 'general'));
+              return snap.exists() ? snap.data() : null;
+            } catch (err: any) {
+              const code = String(err?.code || '');
+              if (code.includes('permission-denied')) {
+                deniedCols.push('settings/general');
+              } else {
+                otherErrors.push(`settings/general: ${err?.message || code}`);
+              }
+              return null;
+            }
+          };
+
+          const [aSnap, tSnap, bSnap, dSnap, eSnap, iSnap, fSnap, generalSettings] = await Promise.all([
+            safeGetDocs('assets'),
+            safeGetDocs('transactions'),
+            safeGetDocs('brokers'),
+            safeGetDocs('dividends'),
+            safeGetDocs('emergency_expenses'),
+            safeGetDocs('planned_incomes'),
+            safeGetDocs('fundamentals'),
+            safeGetSettingsGeneral(),
           ]);
 
-          const loadedAssets = aSnap.docs.map((d) => normalizeAssetDoc(d.id, d.data()));
-          const loadedTxs = tSnap.docs.map((d) => normalizeTxDoc(d.id, d.data()));
-          const loadedDivs = dSnap.docs.map((d) => normalizeDividendDoc(d.id, d.data()));
-          const loadedBrokers = bSnap.docs.map((d) => ({ id: d.id, name: String((d.data() as any).name || d.id) })) as Broker[];
-          const loadedExp = eSnap.docs.map((d) => {
-            const data: any = d.data();
-            return {
-              id: d.id,
-              description: String(data.description || ''),
-              value: Number(data.value ?? data.amount ?? 0) || 0,
-              date: String(data.date || '').slice(0, 10),
-              paid: Boolean(data.paid),
-            };
-          }) as EmergencyExpense[];
-          const loadedInc = iSnap.docs.map((d) => {
-            const data: any = d.data();
-            return {
-              id: d.id,
-              description: String(data.description || ''),
-              value: Number(data.value ?? data.amount ?? 0) || 0,
-              date: String(data.date || '').slice(0, 10),
-              received: Boolean(data.received),
-            };
-          }) as PlannedIncome[];
-          const loadedFund = fSnap.docs.map((d) => {
-            const data: any = d.data();
-            return {
-              id: d.id,
-              ticker: String(data.ticker || d.id).toUpperCase(),
-              createdAt: String(data.createdAt || new Date().toISOString()),
-            };
-          }) as FundamentalWatchItem[];
+          const loadedAssets = aSnap ? aSnap.docs.map((d) => normalizeAssetDoc(d.id, d.data())) : [];
+          const loadedTxs = tSnap ? tSnap.docs.map((d) => normalizeTxDoc(d.id, d.data())) : [];
+          const loadedDivs = dSnap ? dSnap.docs.map((d) => normalizeDividendDoc(d.id, d.data())) : [];
+          const loadedBrokers = bSnap
+            ? (bSnap.docs.map((d) => ({ id: d.id, name: String((d.data() as any).name || d.id) })) as Broker[])
+            : [];
+          const loadedExp = eSnap
+            ? (eSnap.docs.map((d) => {
+                const data: any = d.data();
+                return {
+                  id: d.id,
+                  description: String(data.description || ''),
+                  value: Number(data.value ?? data.amount ?? 0) || 0,
+                  date: String(data.date || '').slice(0, 10),
+                  paid: Boolean(data.paid),
+                };
+              }) as EmergencyExpense[])
+            : [];
+          const loadedInc = iSnap
+            ? (iSnap.docs.map((d) => {
+                const data: any = d.data();
+                return {
+                  id: d.id,
+                  description: String(data.description || ''),
+                  value: Number(data.value ?? data.amount ?? 0) || 0,
+                  date: String(data.date || '').slice(0, 10),
+                  received: Boolean(data.received),
+                };
+              }) as PlannedIncome[])
+            : [];
+          const loadedFund = fSnap
+            ? (fSnap.docs.map((d) => {
+                const data: any = d.data();
+                return {
+                  id: d.id,
+                  ticker: String(data.ticker || d.id).toUpperCase(),
+                  createdAt: String(data.createdAt || new Date().toISOString()),
+                };
+              }) as FundamentalWatchItem[])
+            : [];
 
-          let loadedSettingsData: any = sSnap.exists() ? sSnap.data() : null;
-          if (!loadedSettingsData) {
-            const allSettings = await getDocs(userCol('settings'));
-            if (!allSettings.empty) loadedSettingsData = allSettings.docs[0].data();
+          let loadedSettingsData: any = generalSettings;
+          if (!loadedSettingsData && !deniedCols.includes('settings/general')) {
+            try {
+              const allSettings = await getDocs(userCol('settings'));
+              if (!allSettings.empty) loadedSettingsData = allSettings.docs[0].data();
+            } catch {
+              // ignore if list permission is restricted on settings
+            }
           }
 
           const consolidated = runAssetConsolidation(loadedAssets, loadedTxs, loadedDivs);
@@ -313,6 +357,14 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
               fundamentals: loadedFund.length,
               lastLoadedAt: new Date().toISOString(),
             });
+
+            if (deniedCols.length > 0) {
+              setFirestoreError(
+                `Permissão negada no Cloud Firestore nas coleções: ${deniedCols.join(', ')}. Atualize as Regras do Firestore em dash-investimento para liberar users/{userId}/** ao usuário autenticado (isOwner(userId)).`
+              );
+            } else if (otherErrors.length > 0) {
+              setFirestoreError(`Erro ao ler Firestore (${otherErrors[0]}).`);
+            }
           }
         } else {
           const raw = localStorage.getItem(storageKey);
