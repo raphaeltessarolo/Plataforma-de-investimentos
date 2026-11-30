@@ -777,11 +777,10 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
   };
 
   const bulkAddDividends = async (divs: Array<Omit<Dividend, 'id'>>) => {
+    if (divs.length === 0) return;
     const withIds = divs.map((d) => ({ ...d, id: uid('div') }));
     setDividends((prev) => [...prev, ...withIds]);
-    if (useFirestore) {
-      await Promise.all(withIds.map((d) => fsSet('dividends', d.id, d)));
-    }
+    await fsBatchSet('dividends', withIds);
   };
 
   const deleteDividend = async (divId: string) => {

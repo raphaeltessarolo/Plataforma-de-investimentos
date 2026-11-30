@@ -17,7 +17,7 @@ import { useUI } from '../contexts/UIContext';
 import { daysBetween, formatDateBR, todayISO } from '../utils/formatters';
 
 export function DividendsPage() {
-  const { assets, activePositions, dividends, upsertDividend, bulkAddDividends, deleteDividend, updateSettings } = usePortfolio();
+  const { assets, activePositions, dividends, upsertAsset, upsertDividend, bulkAddDividends, deleteDividend, updateSettings } = usePortfolio();
   const { maskCurrency, hideValues, notify } = useUI();
 
   const [assetId, setAssetId] = useState(assets[0]?.id || '');
@@ -123,59 +123,135 @@ export function DividendsPage() {
     if (!file) return;
     const byTicker = new Map(assets.map((a) => [a.ticker.toUpperCase(), a]));
 
+    const normKey = (s: string) =>
+      s
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .trim();
+
+    const pickCol = (row: Record<string, any>, aliases: string[]) => {
+      for (const k of aliases) {
+        if (row[k] !== undefined && row[k] !== null && String(row[k]).trim() !== '') return row[k];
+      }
+      const map = new Map<string, any>();
+      for (const [k, v] of Object.entries(row)) map.set(normKey(k), v);
+      for (const k of aliases) {
+        const v = map.get(normKey(k));
+        if (v !== undefined && v !== null && String(v).trim() !== '') return v;
+      }
+      return undefined;
+    };
+
+    const parseMoney = (rawVal: unknown): number => {
+      if (typeof rawVal === 'number') return Number.isFinite(rawVal) ? rawVal : 0;
+      const str = String(rawVal || '').trim().replace(/[R$\s]/g, '');
+      if (!str || str === '-' || str.toLowerCase() === 'total') return 0;
+      const n = Number(
+        str.includes(',') && str.includes('.')
+          ? str.replace(/\./g, '').replace(',', '.')
+          : str.replace(',', '.')
+      );
+      return Number.isFinite(n) ? n : 0;
+    };
+
+    const parseDate = (rawDt: unknown): string => {
+      if (typeof rawDt === 'number' && rawDt > 20000) {
+        const utcDays = Math.floor(rawDt - 25569);
+        return new Date(utcDays * 86_400_000).toISOString().slice(0, 10);
+      }
+      const str = String(rawDt || todayISO()).trim();
+      const br = str.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+      if (br) return `${br[3]}-${br[2]}-${br[1]}`;
+      return str.slice(0, 10);
+    };
+
     const processRows = async (rows: any[]) => {
       const existingKeys = new Set(
         dividends.map((d) => `${d.asset_id}|${d.date}|${d.type}|${d.value.toFixed(2)}`)
       );
       const toAdd: Array<Omit<typeof dividends[0], 'id'>> = [];
+      let skippedDuplicates = 0;
+
       for (const row of rows) {
-        const rawMov = String(row['Movimentação'] || row.Movimentacao || row.Tipo || row.type || '').trim();
-        const movLower = rawMov.toLowerCase();
-        // If this is a B3 Movimentação file, keep only proventos rows
-        if (row['Movimentação'] || row.Movimentacao) {
+        const rawProdVal = pickCol(row, ['Produto', 'Ticker', 'Ativo', 'Código de Negociação', 'Codigo']);
+        if (!rawProdVal) continue;
+        const rawProd = String(rawProdVal).trim();
+        if (!rawProd || rawProd.toLowerCase() === 'total') continue;
+
+        const rawMov = String(
+          pickCol(row, ['Tipo de Evento', 'Movimentação', 'Movimentacao', 'Tipo', 'Evento', 'type']) || ''
+        ).trim();
+        const movNorm = normKey(rawMov);
+
+        // If this is a B3 Movimentação file (has Movimentação column), keep only proventos lines
+        if (pickCol(row, ['Movimentação', 'Movimentacao']) && !pickCol(row, ['Tipo de Evento'])) {
           const isProvento =
-            movLower.includes('dividendo') ||
-            movLower.includes('juros sobre capital') ||
-            movLower.includes('jcp') ||
-            movLower.includes('rendimento');
+            movNorm.includes('dividendo') ||
+            movNorm.includes('juros sobre capital') ||
+            movNorm.includes('jcp') ||
+            movNorm.includes('rendimento');
           if (!isProvento) continue;
         }
 
-        const rawProd = String(row.Produto || row.Ticker || row.Ativo || row.ticker || '').trim();
-        const tickerPart = rawProd.split(/\s+-\s+/)[0].trim().toUpperCase().replace(/F$/, '');
-        const a = byTicker.get(tickerPart);
-        if (!a) continue;
+        const dashParts = rawProd.split(/\s+-\s+/);
+        const tickerRaw = dashParts[0].trim().toUpperCase();
+        const tickerClean = /^[A-Z]{4}\d{1,2}F$/.test(tickerRaw) ? tickerRaw.slice(0, -1) : tickerRaw;
+        const assetName = dashParts.length > 1 ? dashParts.slice(1).join(' - ').trim() : tickerClean;
 
-        const rawVal = row['Valor da Operação'] ?? row['Valor Líquido'] ?? row.Valor ?? row.value ?? 0;
-        const valStr = String(rawVal).trim().replace(/[R$\s]/g, '');
-        const val = Number(
-          valStr.includes(',') && valStr.includes('.')
-            ? valStr.replace(/\./g, '').replace(',', '.')
-            : valStr.replace(',', '.')
+        const val = parseMoney(
+          pickCol(row, ['Valor líquido', 'Valor Líquido', 'Valor liquido', 'Valor da Operação', 'Valor da Operacao', 'Valor', 'Total', 'value'])
         );
-        const dtRaw = String(row.Data || row.date || row.Pagamento || todayISO()).trim().slice(0, 10);
-        const dt = dtRaw.includes('/') ? dtRaw.split('/').reverse().join('-') : dtRaw;
+        if (val <= 0) continue;
+
+        const dt = parseDate(
+          pickCol(row, ['Pagamento', 'Data de Pagamento', 'Data', 'date'])
+        );
 
         const dType: DividendType =
-          movLower.includes('jcp') || movLower.includes('juros sobre capital')
+          movNorm.includes('jcp') || movNorm.includes('juros sobre capital')
             ? 'JCP'
-            : movLower.includes('rend')
+            : movNorm.includes('rend')
             ? 'Rendimento'
             : 'Dividendo';
 
-        if (Number.isFinite(val) && val > 0) {
-          const key = `${a.id}|${dt}|${dType}|${val.toFixed(2)}`;
-          if (existingKeys.has(key)) continue;
-          existingKeys.add(key);
-          toAdd.push({ asset_id: a.id, date: dt, type: dType, value: val });
+        // Find existing asset or register it so historical dividends (e.g. CMIG4 already sold) are preserved
+        let a = byTicker.get(tickerClean);
+        if (!a) {
+          const isFii = /^[A-Z]{4}11$/.test(tickerClean) && !['TAEE11', 'SAPR11', 'KLBN11', 'SANB11', 'BPAC11', 'SULA11', 'GOLD11', 'IVVB11', 'BOVA11'].includes(tickerClean);
+          a = await upsertAsset({
+            ticker: tickerClean,
+            name: assetName,
+            type: isFii ? 'FII' : 'Ação',
+            category: isFii ? 'FIIs' : 'Ações',
+            sector: 'Outros',
+            isEmergencyReserve: false,
+            currency: 'BRL',
+            currentPrice: 0,
+          });
+          byTicker.set(tickerClean, a);
         }
+
+        const key = `${a.id}|${dt}|${dType}|${val.toFixed(2)}`;
+        if (existingKeys.has(key)) {
+          skippedDuplicates += 1;
+          continue;
+        }
+        existingKeys.add(key);
+        toAdd.push({ asset_id: a.id, date: dt, type: dType, value: val });
       }
+
       if (toAdd.length > 0) {
         await bulkAddDividends(toAdd);
         await updateSettings({ lastDividendsImport: new Date().toISOString() });
-        notify(`${toAdd.length} proventos importados!`, 'success');
+        notify(
+          `${toAdd.length} proventos importados!${skippedDuplicates ? ` (${skippedDuplicates} duplicado(s) ignorado(s))` : ''}`,
+          'success'
+        );
+      } else if (skippedDuplicates > 0) {
+        notify(`Todos os ${skippedDuplicates} proventos desta planilha já estavam cadastrados.`, 'info');
       } else {
-        notify('Nenhum provento novo encontrado (suporta planilhas B3 Movimentação ou Ticker/Data/Tipo/Valor).', 'error');
+        notify('Nenhum provento encontrado (suporta B3 Proventos Recebidos, B3 Movimentação ou Ticker/Data/Tipo/Valor).', 'error');
       }
     };
 
