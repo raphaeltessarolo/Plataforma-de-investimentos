@@ -192,12 +192,24 @@ function normalizeDividendDoc(id: string, raw: any, assetLookup: Map<string, str
     assetLookup.get(rawAssetRef.toUpperCase()) ||
     rawAssetRef;
 
+  const parsedDataCom = raw.dataCom ? normalizeDateField(raw.dataCom) : undefined;
+  const parsedPerShare =
+    raw.perShare !== undefined && raw.perShare !== null ? parseLocalizedNumber(raw.perShare) : undefined;
+  const parsedSource =
+    raw.source === 'manual' || raw.source === 'import' || raw.source === 'auto'
+      ? raw.source
+      : undefined;
+
   return {
     id,
     asset_id: resolvedAssetId,
     date: normalizeDateField(raw.date ?? raw.data),
     type: dType,
     value: parseLocalizedNumber(raw.value ?? raw.amount ?? raw.total ?? raw.valor ?? 0),
+    ...(parsedDataCom ? { dataCom: parsedDataCom } : {}),
+    ...(parsedPerShare && parsedPerShare > 0 ? { perShare: parsedPerShare } : {}),
+    ...(parsedSource ? { source: parsedSource } : {}),
+    ...(raw.eventKey ? { eventKey: String(raw.eventKey) } : {}),
   };
 }
 
@@ -230,6 +242,7 @@ interface PortfolioContextValue {
   deleteBroker: (brokerId: string) => Promise<void>;
   upsertDividend: (div: Omit<Dividend, 'id'> & { id?: string }) => Promise<Dividend>;
   bulkAddDividends: (divs: Array<Omit<Dividend, 'id'>>) => Promise<void>;
+  bulkUpsertDividends: (divs: Array<Omit<Dividend, 'id'> & { id?: string }>) => Promise<void>;
   deleteDividend: (divId: string) => Promise<void>;
   upsertEmergencyExpense: (exp: Omit<EmergencyExpense, 'id'> & { id?: string }) => Promise<void>;
   bulkAddEmergencyExpenses: (exps: Array<Omit<EmergencyExpense, 'id'>>) => Promise<void>;
@@ -632,9 +645,16 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
   const activePositions = useMemo(() => positions.filter((p) => p.quantity > 0.000001), [positions]);
 
   // Firestore helpers (including chunked writeBatch for fast 800+ row B3 imports & resets)
+  const stripUndefined = (obj: Record<string, any>) => {
+    const clean: Record<string, any> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (v !== undefined) clean[k] = v;
+    }
+    return clean;
+  };
   const fsSet = async (colName: string, id: string, data: any) => {
     if (useFirestore && db && user) {
-      await setDoc(doc(db, 'users', user.uid, colName, id), data, { merge: true });
+      await setDoc(doc(db, 'users', user.uid, colName, id), stripUndefined(data), { merge: true });
     }
   };
   const fsDel = async (colName: string, id: string) => {
@@ -647,7 +667,7 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
     for (let i = 0; i < items.length; i += 400) {
       const batch = writeBatch(db);
       for (const item of items.slice(i, i + 400)) {
-        batch.set(doc(db, 'users', user.uid, colName, item.id), item, { merge: true });
+        batch.set(doc(db, 'users', user.uid, colName, item.id), stripUndefined(item), { merge: true });
       }
       await batch.commit();
     }
@@ -781,6 +801,19 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
     const withIds = divs.map((d) => ({ ...d, id: uid('div') }));
     setDividends((prev) => [...prev, ...withIds]);
     await fsBatchSet('dividends', withIds);
+  };
+
+  const bulkUpsertDividends = async (divs: Array<Omit<Dividend, 'id'> & { id?: string }>) => {
+    if (divs.length === 0) return;
+    const prepared: Dividend[] = divs.map((d) => ({ ...d, id: d.id || uid('div') }));
+    const byId = new Map(prepared.map((d) => [d.id, d]));
+    setDividends((prev) => {
+      const updated = prev.map((existing) => (byId.has(existing.id) ? byId.get(existing.id)! : existing));
+      const existingIds = new Set(prev.map((d) => d.id));
+      const inserted = prepared.filter((d) => !existingIds.has(d.id));
+      return [...updated, ...inserted];
+    });
+    await fsBatchSet('dividends', prepared);
   };
 
   const deleteDividend = async (divId: string) => {
@@ -979,6 +1012,7 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
         deleteBroker,
         upsertDividend,
         bulkAddDividends,
+        bulkUpsertDividends,
         deleteDividend,
         upsertEmergencyExpense,
         bulkAddEmergencyExpenses,

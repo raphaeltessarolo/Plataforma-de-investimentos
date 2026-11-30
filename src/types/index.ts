@@ -54,9 +54,13 @@ export type DividendType = 'Dividendo' | 'JCP' | 'Rendimento';
 export interface Dividend {
   id: string;
   asset_id: string;
-  date: string; // YYYY-MM-DD
+  date: string; // Data de Pagamento (YYYY-MM-DD)
   type: DividendType;
-  value: number;
+  value: number; // Valor líquido total (R$)
+  dataCom?: string; // Data Com / Data limite de posse (YYYY-MM-DD)
+  perShare?: number; // Valor líquido unitário por ação/cota
+  source?: 'manual' | 'import' | 'auto';
+  eventKey?: string; // Chave canônica para anti-duplicação entre análises
 }
 
 export interface EmergencyExpense {

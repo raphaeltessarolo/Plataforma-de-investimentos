@@ -624,74 +624,473 @@ export async function fetchFundamentalsForTicker(rawTicker: string, statementLtm
   };
 }
 
-export async function fetchAutoDividends(positions: Array<{ asset_id: string; ticker: string; quantity: number; category: string }>) {
+interface RawDividendEvent {
+  dataCom?: string; // ISO YYYY-MM-DD
+  paymentDate: string; // ISO YYYY-MM-DD
+  type: 'Dividendo' | 'JCP' | 'Rendimento';
+  grossPerShare: number;
+  provider: 'Investidor10' | 'Fundamentus' | 'B3' | 'Yahoo';
+}
+
+function parseBRDateToISO(raw: string): string | null {
+  const s = String(raw || '').trim();
+  const m = s.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (!m) return null;
+  const iso = `${m[3]}-${m[2]}-${m[1]}`;
+  const dt = new Date(`${iso}T12:00:00Z`);
+  if (Number.isNaN(dt.getTime())) return null;
+  return iso;
+}
+
+function parseBRDecimal(raw: string): number {
+  const clean = String(raw || '')
+    .trim()
+    .replace(/[R$\s]/g, '');
+  if (!clean || clean === '-') return 0;
+  const normalized =
+    clean.includes(',') && clean.includes('.')
+      ? clean.replace(/\./g, '').replace(',', '.')
+      : clean.replace(',', '.');
+  const n = parseFloat(normalized);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function normalizeMarketDividendType(
+  rawLabel: string,
+  isFii: boolean
+): 'Dividendo' | 'JCP' | 'Rendimento' | null {
+  const norm = String(rawLabel || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+
+  // Skip non-cash corporate events
+  if (
+    norm.includes('bonifica') ||
+    norm.includes('desdobra') ||
+    norm.includes('grupamento') ||
+    norm.includes('subscri') ||
+    norm.includes('cisao') ||
+    norm.includes('incorpor') ||
+    norm.includes('restituicao')
+  ) {
+    return null;
+  }
+
+  if (norm.includes('jcp') || norm.includes('jscp') || norm.includes('juros') || norm.includes('jrs cap')) {
+    return 'JCP';
+  }
+  if (isFii || norm.includes('rend')) {
+    return 'Rendimento';
+  }
+  return 'Dividendo';
+}
+
+async function fetchInvestidor10Dividends(
+  ticker: string,
+  isFii: boolean,
+  cutoffISO: string
+): Promise<RawDividendEvent[]> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    const segment = isFii ? 'fiis' : 'acoes';
+    const url = `https://investidor10.com.br/${segment}/${encodeURIComponent(ticker.toLowerCase())}/`;
+    const resp = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+    });
+    clearTimeout(timer);
+    if (!resp.ok) return [];
+
+    const html = await resp.text();
+    const tableMatch = html.match(/id="table-dividends-history"[\s\S]*?<\/table>/i);
+    if (!tableMatch) return [];
+
+    const tbodyMatch = tableMatch[0].match(/<tbody[\s\S]*?<\/tbody>/i);
+    const bodyHtml = tbodyMatch ? tbodyMatch[0] : tableMatch[0];
+    const rows = [...bodyHtml.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)];
+
+    const out: RawDividendEvent[] = [];
+    for (const row of rows) {
+      const cells = [...row[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map((c) =>
+        c[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
+      );
+      if (cells.length < 4) continue;
+      // Columns: [Tipo, Data Com, Pagamento, Valor]
+      const [rawType, rawDataCom, rawPayment, rawValue] = cells;
+      const dType = normalizeMarketDividendType(rawType, isFii);
+      if (!dType) continue;
+
+      const paymentDate = parseBRDateToISO(rawPayment);
+      if (!paymentDate || paymentDate < cutoffISO) continue;
+
+      const grossPerShare = parseBRDecimal(rawValue);
+      if (grossPerShare <= 0) continue;
+
+      const dataCom = parseBRDateToISO(rawDataCom) || undefined;
+      out.push({
+        dataCom,
+        paymentDate,
+        type: dType,
+        grossPerShare,
+        provider: 'Investidor10',
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchFundamentusDividends(
+  ticker: string,
+  isFii: boolean,
+  cutoffISO: string
+): Promise<RawDividendEvent[]> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5500);
+    const endpoint = isFii ? 'fii_proventos.php' : 'proventos.php';
+    const url = `https://www.fundamentus.com.br/${endpoint}?papel=${encodeURIComponent(ticker)}&tipo=2`;
+    const resp = await fetch(url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+    });
+    clearTimeout(timer);
+    if (!resp.ok) return [];
+
+    const buf = await resp.arrayBuffer();
+    const html = new TextDecoder('latin1').decode(buf);
+    const tbody = html.match(/<tbody[\s\S]*?<\/tbody>/i)?.[0];
+    if (!tbody) return [];
+
+    const rows = [...tbody.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)];
+    const out: RawDividendEvent[] = [];
+
+    for (const row of rows) {
+      const cells = [...row[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map((c) =>
+        c[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
+      );
+      if (cells.length < 4) continue;
+
+      let rawDataCom = '';
+      let rawType = '';
+      let rawPayment = '';
+      let rawValue = '';
+      let perQty = 1;
+
+      if (isFii) {
+        // FII columns: [Data Com, Tipo, Data Pagamento, Valor]
+        [rawDataCom, rawType, rawPayment, rawValue] = cells;
+      } else {
+        // Ações columns: [Data Com, Valor, Tipo, Data Pagamento, Por quantas ações]
+        [rawDataCom, rawValue, rawType, rawPayment] = cells;
+        perQty = Math.max(1, parseBRDecimal(cells[4] || '1'));
+      }
+
+      const dType = normalizeMarketDividendType(rawType, isFii);
+      if (!dType) continue;
+
+      const paymentDate = parseBRDateToISO(rawPayment);
+      if (!paymentDate || paymentDate < cutoffISO) continue;
+
+      const grossPerShare = parseBRDecimal(rawValue) / perQty;
+      if (grossPerShare <= 0) continue;
+
+      const dataCom = parseBRDateToISO(rawDataCom) || undefined;
+      out.push({
+        dataCom,
+        paymentDate,
+        type: dType,
+        grossPerShare,
+        provider: 'Fundamentus',
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function matchesB3ShareClass(isin: string, ticker: string): boolean {
+  const upperIsin = String(isin || '').toUpperCase();
+  const suffix = ticker.match(/(\d{1,2})$/)?.[1] || '';
+  if (!upperIsin || !suffix) return true;
+  if (suffix === '3') return upperIsin.includes('ACNOR');
+  if (suffix === '4') return upperIsin.includes('ACNPR');
+  if (suffix === '5') return upperIsin.includes('ACNPA');
+  if (suffix === '6') return upperIsin.includes('ACNPB');
+  if (suffix === '11') return upperIsin.includes('CDAM') || upperIsin.includes('UNIT');
+  return true;
+}
+
+async function fetchB3OfficialDividends(
+  ticker: string,
+  cutoffISO: string
+): Promise<RawDividendEvent[]> {
+  try {
+    const issuingCompany = ticker.slice(0, 4).toUpperCase();
+    const payload = Buffer.from(JSON.stringify({ issuingCompany, language: 'pt-br' })).toString('base64');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const url = `https://sistemaswebb3-listados.b3.com.br/listedCompaniesProxy/CompanyCall/GetListedSupplementCompany/${payload}`;
+    const resp = await fetch(url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+    });
+    clearTimeout(timer);
+    if (!resp.ok) return [];
+
+    const json: any = await resp.json();
+    const list: any[] = json?.[0]?.cashDividends || [];
+    const out: RawDividendEvent[] = [];
+
+    for (const item of list) {
+      if (!matchesB3ShareClass(item.isinCode || item.assetIssued || '', ticker)) continue;
+      const dType = normalizeMarketDividendType(item.label || '', false);
+      if (!dType) continue;
+
+      const paymentDate = parseBRDateToISO(item.paymentDate);
+      if (!paymentDate || paymentDate < cutoffISO) continue;
+
+      const grossPerShare = parseBRDecimal(item.rate);
+      if (grossPerShare <= 0) continue;
+
+      const dataCom = parseBRDateToISO(item.lastDatePrior) || undefined;
+      out.push({
+        dataCom,
+        paymentDate,
+        type: dType,
+        grossPerShare,
+        provider: 'B3',
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchYahooDividends(
+  norm: NormalizedTicker,
+  isFii: boolean,
+  cutoffISO: string
+): Promise<RawDividendEvent[]> {
+  const out: RawDividendEvent[] = [];
+  const nowSec = Math.floor(Date.now() / 1000);
+  const period1 = nowSec - 365 * 86400;
+  const period2 = nowSec + 365 * 86400;
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(norm.yahooSymbol)}?period1=${period1}&period2=${period2}&interval=1d&events=div`;
+    const resp = await fetch(url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    });
+    clearTimeout(timer);
+    if (resp.ok) {
+      const json: any = await resp.json();
+      const divObj = json?.chart?.result?.[0]?.events?.dividends || {};
+      const divs = Object.values(divObj) as Array<{ amount: number; date: number }>;
+      for (const d of divs) {
+        const grossPerShare = Number(d.amount || 0);
+        if (grossPerShare <= 0) continue;
+        const dt = new Date(d.date * 1000).toISOString().slice(0, 10);
+        if (dt < cutoffISO) continue;
+        out.push({
+          dataCom: dt,
+          paymentDate: dt,
+          type: isFii ? 'Rendimento' : 'Dividendo',
+          grossPerShare,
+          provider: 'Yahoo',
+        });
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // Also check Yahoo calendarEvents for confirmed upcoming dividendDate (especially useful for US stocks/REITs)
+  try {
+    const summary: any = await Promise.race([
+      yahooFinance.quoteSummary(norm.yahooSymbol, { modules: ['calendarEvents', 'summaryDetail'] }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 3500)),
+    ]);
+    const divDateRaw = summary?.calendarEvents?.dividendDate;
+    const exDateRaw = summary?.calendarEvents?.exDividendDate;
+    const todayStr = new Date().toISOString().slice(0, 10);
+    if (divDateRaw) {
+      const payISO = new Date(divDateRaw).toISOString().slice(0, 10);
+      if (payISO > todayStr) {
+        const exISO = exDateRaw ? new Date(exDateRaw).toISOString().slice(0, 10) : undefined;
+        // Prefer the latest historical per-share payout as the declared upcoming payout if Yahoo doesn't expose it
+        const lastKnown = out.length > 0 ? out[out.length - 1].grossPerShare : 0;
+        const annualRate = Number(summary?.summaryDetail?.dividendRate || 0);
+        const estimatedPerShare = lastKnown > 0 ? lastKnown : annualRate > 0 ? annualRate / 4 : 0;
+        const alreadyListed = out.some((e) => e.paymentDate === payISO);
+        if (estimatedPerShare > 0 && !alreadyListed) {
+          out.push({
+            dataCom: exISO,
+            paymentDate: payISO,
+            type: isFii ? 'Rendimento' : 'Dividendo',
+            grossPerShare: Number(estimatedPerShare.toFixed(4)),
+            provider: 'Yahoo',
+          });
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return out;
+}
+
+function computeEntitledQuantity(
+  pos: {
+    quantity: number;
+    transactions?: Array<{ date: string; type: 'buy' | 'sell'; quantity: number }>;
+  },
+  dataCom: string | undefined,
+  todayISO: string
+): number {
+  const txs = pos.transactions;
+  if (!txs || txs.length === 0) return pos.quantity;
+  // If Data Com is still in the future (or unknown), project using the current active quantity
+  if (!dataCom || dataCom > todayISO) return pos.quantity;
+
+  // Otherwise calculate exact quantity held at the end of Data Com (inclusive)
+  const sorted = txs.slice().sort((a, b) => {
+    const cmp = a.date.localeCompare(b.date);
+    if (cmp !== 0) return cmp;
+    return a.type === b.type ? 0 : a.type === 'buy' ? -1 : 1;
+  });
+  let qty = 0;
+  for (const tx of sorted) {
+    if (tx.date > dataCom) break;
+    const q = Number(tx.quantity) || 0;
+    qty = tx.type === 'buy' ? qty + q : Math.max(0, qty - q);
+  }
+  return qty;
+}
+
+export async function fetchAutoDividends(
+  positions: Array<{
+    asset_id: string;
+    ticker: string;
+    quantity: number;
+    category: string;
+    transactions?: Array<{ date: string; type: 'buy' | 'sell'; quantity: number }>;
+  }>
+) {
+  const today = new Date();
+  const todayISO = today.toISOString().slice(0, 10);
+  const cutoffDate = new Date(today.getTime() - 365 * 86_400_000);
+  const cutoffISO = cutoffDate.toISOString().slice(0, 10);
+
+  const eligible = positions.filter(
+    (p) => p.quantity > 0 && ['Ações', 'FIIs', 'Exterior'].includes(p.category)
+  );
+
   const events: Array<{
     asset_id: string;
     ticker: string;
     date: string;
+    dataCom?: string;
     type: 'Dividendo' | 'JCP' | 'Rendimento';
     value: number;
     perShare: number;
+    grossPerShare: number;
+    quantity: number;
+    isFuture: boolean;
+    dataComPending: boolean;
+    eventKey: string;
+    provider: string;
   }> = [];
 
-  const now = new Date();
-  for (const pos of positions) {
-    if (pos.quantity <= 0) continue;
-    if (!['Ações', 'FIIs', 'Exterior'].includes(pos.category)) continue;
+  const fetchForPosition = async (pos: (typeof eligible)[number]) => {
     const norm = normalizeTickerForYahoo(pos.ticker);
-    let captured = false;
+    const isFii = pos.category === 'FIIs';
+    let rawEvents: RawDividendEvent[] = [];
 
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 3500);
-      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(norm.yahooSymbol)}?interval=1d&range=6mo&events=div`;
-      const resp = await fetch(url, {
-        signal: controller.signal,
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-      });
-      clearTimeout(timer);
-      if (resp.ok) {
-        const json: any = await resp.json();
-        const divObj = json?.chart?.result?.[0]?.events?.dividends || {};
-        const divs = Object.values(divObj) as Array<{ amount: number; date: number }>;
-        if (divs.length > 0) {
-          for (const d of divs.slice(-4)) {
-            const perShare = Number(d.amount || 0);
-            if (perShare > 0) {
-              events.push({
-                asset_id: pos.asset_id,
-                ticker: pos.ticker,
-                date: new Date(d.date * 1000).toISOString().slice(0, 10),
-                type: pos.category === 'FIIs' ? 'Rendimento' : 'Dividendo',
-                value: Number((perShare * pos.quantity).toFixed(2)),
-                perShare: Number(perShare.toFixed(4)),
-              });
-              captured = true;
-            }
-          }
-        }
+    if (norm.isBrazilian) {
+      // 1. Primary: Investidor10 (exact 8-decimal precision + latest announced future payments + accurate share classes)
+      rawEvents = await fetchInvestidor10Dividends(norm.canonical, isFii, cutoffISO);
+
+      // 2. Fallback: Fundamentus (lightweight table with both past & future B3 announcements)
+      if (rawEvents.length === 0) {
+        rawEvents = await fetchFundamentusDividends(norm.canonical, isFii, cutoffISO);
       }
-    } catch {
-      // ignore
+
+      // 3. Fallback for Ações: B3 official API
+      if (rawEvents.length === 0 && !isFii) {
+        rawEvents = await fetchB3OfficialDividends(norm.canonical, cutoffISO);
+      }
+
+      // 4. Last-resort fallback for B3: Yahoo v8
+      if (rawEvents.length === 0) {
+        rawEvents = await fetchYahooDividends(norm, isFii, cutoffISO);
+      }
+    } else {
+      // Exterior / International (US stocks, REITs, ETFs)
+      rawEvents = await fetchYahooDividends(norm, isFii, cutoffISO);
     }
 
-    if (!captured) {
-      const q = await fetchSingleQuote(pos.ticker);
-      if (q.price > 0) {
-        const dy = q.dividendYield ?? (pos.category === 'FIIs' ? 9.6 : 5.5);
-        const monthlyPerShare = (q.price * (dy / 100)) / (pos.category === 'FIIs' ? 12 : 4);
-        const payDate = new Date(now.getFullYear(), now.getMonth(), pos.category === 'FIIs' ? 15 : 22);
-        events.push({
-          asset_id: pos.asset_id,
-          ticker: pos.ticker,
-          date: payDate.toISOString().slice(0, 10),
-          type: pos.category === 'FIIs' ? 'Rendimento' : 'JCP',
-          value: Number((monthlyPerShare * pos.quantity).toFixed(2)),
-          perShare: Number(monthlyPerShare.toFixed(4)),
-        });
-      }
+    const seenLocalKeys = new Set<string>();
+    const posEvents: typeof events = [];
+
+    for (const ev of rawEvents) {
+      const entitledQty = computeEntitledQuantity(pos, ev.dataCom, todayISO);
+      if (entitledQty <= 0) continue;
+
+      // Apply 15% IRRF on Brazilian JCP to match B3 "Valor líquido"
+      const netFactor = norm.isBrazilian && ev.type === 'JCP' ? 0.85 : 1;
+      const netPerShare = ev.grossPerShare * netFactor;
+      const totalNet = Number((netPerShare * entitledQty).toFixed(2));
+      if (totalNet <= 0) continue;
+
+      const eventKey = `${pos.asset_id}|p:${ev.paymentDate}|dc:${ev.dataCom || ev.paymentDate}|${ev.type}|ps:${ev.grossPerShare.toFixed(4)}`;
+      if (seenLocalKeys.has(eventKey)) continue;
+      seenLocalKeys.add(eventKey);
+
+      posEvents.push({
+        asset_id: pos.asset_id,
+        ticker: pos.ticker,
+        date: ev.paymentDate,
+        dataCom: ev.dataCom,
+        type: ev.type,
+        value: totalNet,
+        perShare: Number(netPerShare.toFixed(6)),
+        grossPerShare: Number(ev.grossPerShare.toFixed(6)),
+        quantity: entitledQty,
+        isFuture: ev.paymentDate > todayISO,
+        dataComPending: Boolean(ev.dataCom && ev.dataCom > todayISO),
+        eventKey,
+        provider: ev.provider,
+      });
+    }
+
+    return posEvents;
+  };
+
+  // Process in controlled concurrency batches of 4 for fast execution without rate-limiting
+  for (let i = 0; i < eligible.length; i += 4) {
+    const chunk = eligible.slice(i, i + 4);
+    const settled = await Promise.all(chunk.map(fetchForPosition));
+    for (const arr of settled) {
+      events.push(...arr);
     }
   }
 
+  // Sort chronologically (future events newest/upcoming first, then recent history)
+  events.sort((a, b) => b.date.localeCompare(a.date));
   return events;
 }
+

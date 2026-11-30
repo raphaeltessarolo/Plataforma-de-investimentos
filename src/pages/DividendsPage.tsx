@@ -15,9 +15,24 @@ import { DividendType } from '../types';
 import { usePortfolio } from '../contexts/PortfolioContext';
 import { useUI } from '../contexts/UIContext';
 import { daysBetween, formatDateBR, todayISO } from '../utils/formatters';
+import {
+  DividendCandidate,
+  reconcileAutoDividends,
+  reconcileImportedDividends,
+} from '../utils/dividendDedupe';
 
 export function DividendsPage() {
-  const { assets, activePositions, dividends, upsertAsset, upsertDividend, bulkAddDividends, deleteDividend, updateSettings } = usePortfolio();
+  const {
+    assets,
+    transactions,
+    activePositions,
+    dividends,
+    upsertAsset,
+    upsertDividend,
+    bulkUpsertDividends,
+    deleteDividend,
+    updateSettings,
+  } = usePortfolio();
   const { maskCurrency, hideValues, notify } = useUI();
 
   const [assetId, setAssetId] = useState(assets[0]?.id || '');
@@ -25,19 +40,30 @@ export function DividendsPage() {
   const [type, setType] = useState<DividendType>('Dividendo');
   const [value, setValue] = useState('');
   const [capturing, setCapturing] = useState(false);
+  const [filterMode, setFilterMode] = useState<'all' | 'received' | 'future'>('all');
 
   const assetMap = useMemo(() => new Map(assets.map((a) => [a.id, a])), [assets]);
   const today = todayISO();
 
   const upcoming = useMemo(
-    () => dividends.filter((d) => d.date >= today).sort((a, b) => a.date.localeCompare(b.date)),
+    () => dividends.filter((d) => d.date > today).sort((a, b) => a.date.localeCompare(b.date)),
     [dividends, today]
   );
 
-  const history = useMemo(
-    () => dividends.slice().sort((a, b) => b.date.localeCompare(a.date)),
-    [dividends]
+  const receivedList = useMemo(
+    () => dividends.filter((d) => d.date <= today),
+    [dividends, today]
   );
+
+  const history = useMemo(() => {
+    const base =
+      filterMode === 'future'
+        ? upcoming
+        : filterMode === 'received'
+        ? receivedList.slice().sort((a, b) => b.date.localeCompare(a.date))
+        : dividends.slice().sort((a, b) => b.date.localeCompare(a.date));
+    return base;
+  }, [dividends, upcoming, receivedList, filterMode]);
 
   const monthlyChart = useMemo(() => {
     const map = new Map<string, number>();
@@ -55,8 +81,8 @@ export function DividendsPage() {
   }, [dividends]);
 
   const totalReceived = useMemo(
-    () => dividends.filter((d) => d.date <= today).reduce((s, d) => s + d.value, 0),
-    [dividends, today]
+    () => receivedList.reduce((s, d) => s + d.value, 0),
+    [receivedList]
   );
   const totalUpcoming = useMemo(
     () => upcoming.reduce((s, d) => s + d.value, 0),
@@ -72,14 +98,26 @@ export function DividendsPage() {
       date,
       type,
       value: Number(value),
+      source: 'manual',
     });
     setValue('');
     notify('Provento lançado com sucesso.', 'success');
   };
 
   const handleAutoCapture = async () => {
+    if (activePositions.length === 0) {
+      notify('Nenhum ativo em carteira para capturar proventos.', 'info');
+      return;
+    }
     setCapturing(true);
     try {
+      const txByAsset = new Map<string, Array<{ date: string; type: 'buy' | 'sell'; quantity: number }>>();
+      for (const tx of transactions) {
+        const arr = txByAsset.get(tx.asset_id) || [];
+        arr.push({ date: tx.date, type: tx.type, quantity: tx.quantity });
+        txByAsset.set(tx.asset_id, arr);
+      }
+
       const resp = await fetch('/api/auto-dividends', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -89,30 +127,60 @@ export function DividendsPage() {
             ticker: p.asset.ticker,
             quantity: p.quantity,
             category: p.asset.category,
+            transactions: txByAsset.get(p.asset.id) || [],
           })),
         }),
       });
-      if (resp.ok) {
-        const json = await resp.json();
-        const found: any[] = json.dividends || [];
-        // Deduplicate against existing asset_id + date
-        const existingKeys = new Set(dividends.map((d) => `${d.asset_id}::${d.date}`));
-        const fresh = found
-          .filter((f) => !existingKeys.has(`${f.asset_id}::${f.date}`))
-          .map((f) => ({
-            asset_id: f.asset_id,
-            date: f.date,
-            type: f.type as DividendType,
-            value: f.value,
-          }));
-
-        if (fresh.length > 0) {
-          await bulkAddDividends(fresh);
-          notify(`${fresh.length} proventos capturados automaticamente!`, 'success');
-        } else {
-          notify('Nenhum novo provento pendente encontrado no período.', 'info');
-        }
+      if (!resp.ok) {
+        notify('Erro ao consultar fontes de proventos. Tente novamente em instantes.', 'error');
+        return;
       }
+
+      const json = await resp.json();
+      const found: any[] = Array.isArray(json.dividends) ? json.dividends : [];
+      const candidates: DividendCandidate[] = found.map((f) => ({
+        asset_id: f.asset_id,
+        date: f.date,
+        type: f.type as DividendType,
+        value: Number(f.value),
+        ...(f.dataCom ? { dataCom: String(f.dataCom) } : {}),
+        ...(typeof f.perShare === 'number' && f.perShare > 0 ? { perShare: f.perShare } : {}),
+        ...(f.eventKey ? { eventKey: String(f.eventKey) } : {}),
+        source: 'auto',
+      }));
+
+      const reconciled = reconcileAutoDividends(dividends, candidates, today);
+      const batchPayload = [...reconciled.toUpdate, ...reconciled.toInsert];
+
+      if (batchPayload.length > 0) {
+        await bulkUpsertDividends(batchPayload);
+        const parts: string[] = [];
+        if (reconciled.toInsert.length > 0) {
+          const detail = [
+            reconciled.newFutureCount > 0 ? `${reconciled.newFutureCount} futuro(s)` : '',
+            reconciled.newPastCount > 0 ? `${reconciled.newPastCount} recebido(s)` : '',
+          ]
+            .filter(Boolean)
+            .join(' + ');
+          parts.push(`${reconciled.toInsert.length} novo(s) (${detail})`);
+        }
+        if (reconciled.updatedFutureCount > 0) {
+          parts.push(`${reconciled.updatedFutureCount} futuro(s) atualizado(s)`);
+        }
+        if (reconciled.skippedDuplicates > 0) {
+          parts.push(`${reconciled.skippedDuplicates} já existente(s) ignorado(s)`);
+        }
+        notify(`Captura automática: ${parts.join(' · ')}.`, 'success');
+      } else if (reconciled.skippedDuplicates > 0) {
+        notify(
+          `Análise concluída: todos os ${reconciled.skippedDuplicates} provento(s) encontrados (passados e futuros) já estavam cadastrados — nenhuma duplicação.`,
+          'info'
+        );
+      } else {
+        notify('Nenhum provento anunciado (passado ou futuro) encontrado para os ativos elegíveis no período.', 'info');
+      }
+    } catch {
+      notify('Falha de conexão ao capturar proventos automáticos.', 'error');
     } finally {
       setCapturing(false);
     }
@@ -167,11 +235,7 @@ export function DividendsPage() {
     };
 
     const processRows = async (rows: any[]) => {
-      const existingKeys = new Set(
-        dividends.map((d) => `${d.asset_id}|${d.date}|${d.type}|${d.value.toFixed(2)}`)
-      );
-      const toAdd: Array<Omit<typeof dividends[0], 'id'>> = [];
-      let skippedDuplicates = 0;
+      const parsedCandidates: DividendCandidate[] = [];
 
       for (const row of rows) {
         const rawProdVal = pickCol(row, ['Produto', 'Ticker', 'Ativo', 'Código de Negociação', 'Codigo']);
@@ -207,6 +271,7 @@ export function DividendsPage() {
         const dt = parseDate(
           pickCol(row, ['Pagamento', 'Data de Pagamento', 'Data', 'date'])
         );
+        const unitVal = parseMoney(pickCol(row, ['Preço unitário', 'Preco unitario', 'Valor unitário']));
 
         const dType: DividendType =
           movNorm.includes('jcp') || movNorm.includes('juros sobre capital')
@@ -218,7 +283,9 @@ export function DividendsPage() {
         // Find existing asset or register it so historical dividends (e.g. CMIG4 already sold) are preserved
         let a = byTicker.get(tickerClean);
         if (!a) {
-          const isFii = /^[A-Z]{4}11$/.test(tickerClean) && !['TAEE11', 'SAPR11', 'KLBN11', 'SANB11', 'BPAC11', 'SULA11', 'GOLD11', 'IVVB11', 'BOVA11'].includes(tickerClean);
+          const isFii =
+            /^[A-Z]{4}11$/.test(tickerClean) &&
+            !['TAEE11', 'SAPR11', 'KLBN11', 'SANB11', 'BPAC11', 'SULA11', 'GOLD11', 'IVVB11', 'BOVA11'].includes(tickerClean);
           a = await upsertAsset({
             ticker: tickerClean,
             name: assetName,
@@ -232,24 +299,29 @@ export function DividendsPage() {
           byTicker.set(tickerClean, a);
         }
 
-        const key = `${a.id}|${dt}|${dType}|${val.toFixed(2)}`;
-        if (existingKeys.has(key)) {
-          skippedDuplicates += 1;
-          continue;
-        }
-        existingKeys.add(key);
-        toAdd.push({ asset_id: a.id, date: dt, type: dType, value: val });
+        parsedCandidates.push({
+          asset_id: a.id,
+          date: dt,
+          type: dType,
+          value: val,
+          ...(unitVal > 0 ? { perShare: unitVal } : {}),
+          source: 'import',
+        });
       }
 
-      if (toAdd.length > 0) {
-        await bulkAddDividends(toAdd);
+      const reconciled = reconcileImportedDividends(dividends, parsedCandidates);
+      const batchPayload = [...reconciled.toUpdate, ...reconciled.toInsert];
+
+      if (batchPayload.length > 0) {
+        await bulkUpsertDividends(batchPayload);
         await updateSettings({ lastDividendsImport: new Date().toISOString() });
-        notify(
-          `${toAdd.length} proventos importados!${skippedDuplicates ? ` (${skippedDuplicates} duplicado(s) ignorado(s))` : ''}`,
-          'success'
-        );
-      } else if (skippedDuplicates > 0) {
-        notify(`Todos os ${skippedDuplicates} proventos desta planilha já estavam cadastrados.`, 'info');
+        const parts: string[] = [];
+        if (reconciled.toInsert.length > 0) parts.push(`${reconciled.toInsert.length} importado(s)`);
+        if (reconciled.toUpdate.length > 0) parts.push(`${reconciled.toUpdate.length} conciliado(s) com previsão automática`);
+        if (reconciled.skippedDuplicates > 0) parts.push(`${reconciled.skippedDuplicates} duplicado(s) ignorado(s)`);
+        notify(`Planilha processada: ${parts.join(' · ')}.`, 'success');
+      } else if (reconciled.skippedDuplicates > 0) {
+        notify(`Todos os ${reconciled.skippedDuplicates} provento(s) desta planilha já estavam cadastrados.`, 'info');
       } else {
         notify('Nenhum provento encontrado (suporta B3 Proventos Recebidos, B3 Movimentação ou Ticker/Data/Tipo/Valor).', 'error');
       }
@@ -271,7 +343,7 @@ export function DividendsPage() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">Dividendos & Proventos</h1>
           <p className="mt-0.5 text-xs text-slate-500">
-            Histórico, agenda de pagamentos futuros com contagem regressiva, importação Excel/CSV e captura automática
+            Histórico, agenda de pagamentos futuros anunciados (com Data Com e anti-duplicação), importação Excel/CSV e captura automática
           </p>
         </div>
 
@@ -283,7 +355,7 @@ export function DividendsPage() {
             className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-60"
           >
             {capturing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5 text-teal-300" />}
-            Capturar Proventos Automáticos
+            {capturing ? 'Buscando passados e futuros...' : 'Capturar Proventos (Passados + Futuros)'}
           </button>
 
           <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
@@ -299,12 +371,12 @@ export function DividendsPage() {
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
           <div className="text-xs font-medium text-slate-500">Total Recebido</div>
           <div className="mt-1.5 font-mono-num text-2xl font-bold text-slate-900">{maskCurrency(totalReceived)}</div>
-          <div className="mt-1 text-[11px] text-slate-500">{dividends.length} lançamentos registrados</div>
+          <div className="mt-1 text-[11px] text-slate-500">{receivedList.length} pagamento(s) efetivado(s)</div>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
           <div className="text-xs font-medium text-slate-500">Provisionado (Agenda Futura)</div>
           <div className="mt-1.5 font-mono-num text-2xl font-bold text-teal-700">{maskCurrency(totalUpcoming)}</div>
-          <div className="mt-1 text-[11px] text-slate-500">{upcoming.length} pagamento(s) a receber</div>
+          <div className="mt-1 text-[11px] text-slate-500">{upcoming.length} pagamento(s) futuro(s) anunciado(s)</div>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
           <div className="text-xs font-medium text-slate-500">Média Mensal (Últimos Meses)</div>
@@ -333,29 +405,56 @@ export function DividendsPage() {
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
-          <div className="mb-3 flex items-center gap-2 text-sm font-bold text-slate-900">
-            <CalendarClock className="h-4 w-4 text-teal-600" />
-            Agenda de Proventos Futuros
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+              <CalendarClock className="h-4 w-4 text-teal-600" />
+              Agenda de Proventos Futuros
+            </div>
+            {upcoming.length > 0 && (
+              <span className="rounded-full bg-teal-50 px-2 py-0.5 text-[10px] font-bold text-teal-700">
+                {upcoming.length}
+              </span>
+            )}
           </div>
           <div className="space-y-2.5 max-h-64 overflow-y-auto">
             {upcoming.length === 0 && (
-              <p className="py-6 text-center text-xs text-slate-500">Nenhum provento futuro provisionado.</p>
+              <p className="py-6 text-center text-xs text-slate-500">
+                Nenhum provento futuro provisionado. Clique em <strong>Capturar Proventos</strong> para buscar anúncios futuros.
+              </p>
             )}
             {upcoming.map((d) => {
               const a = assetMap.get(d.asset_id);
               const daysLeft = daysBetween(today, d.date);
+              const dataComPending = Boolean(d.dataCom && d.dataCom > today);
               return (
                 <div key={d.id} className="flex items-center justify-between rounded-lg border border-slate-100 bg-slate-50 px-3 py-2.5 text-xs">
                   <div>
-                    <div className="font-mono-num font-bold text-slate-900">{a?.ticker || d.asset_id}</div>
-                    <div className="text-[11px] text-slate-500">
-                      {formatDateBR(d.date)} · {d.type}
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono-num font-bold text-slate-900">{a?.ticker || d.asset_id}</span>
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[9px] font-semibold ${
+                          dataComPending
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-teal-100 text-teal-800'
+                        }`}
+                      >
+                        {dataComPending ? 'Data Com aberta' : 'Garantido'}
+                      </span>
                     </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500">
+                      Pgto: {formatDateBR(d.date)} · {d.type}
+                    </div>
+                    {d.dataCom && (
+                      <div className="text-[10px] text-slate-400">
+                        Data Com: {formatDateBR(d.dataCom)}
+                        {d.perShare ? ` · R$ ${d.perShare.toFixed(4)}/cota` : ''}
+                      </div>
+                    )}
                   </div>
                   <div className="text-right">
                     <div className="font-mono-num font-bold text-emerald-700">{maskCurrency(d.value)}</div>
                     <div className="text-[10px] font-semibold text-teal-700">
-                      {daysLeft === 0 ? 'Hoje!' : `Em ${daysLeft} dia(s)`}
+                      {daysLeft === 1 ? 'Amanhã' : `Em ${daysLeft} dia(s)`}
                     </div>
                   </div>
                 </div>
@@ -411,29 +510,92 @@ export function DividendsPage() {
         </button>
       </form>
 
-      {/* History Table */}
+      {/* History & Future Table */}
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
+          <div className="text-xs font-bold text-slate-800">Lançamentos de Proventos</div>
+          <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-[11px] font-semibold">
+            <button
+              type="button"
+              onClick={() => setFilterMode('all')}
+              className={`rounded-md px-2.5 py-1 transition ${
+                filterMode === 'all' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Todos ({dividends.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode('received')}
+              className={`rounded-md px-2.5 py-1 transition ${
+                filterMode === 'received' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Recebidos ({receivedList.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode('future')}
+              className={`rounded-md px-2.5 py-1 transition ${
+                filterMode === 'future' ? 'bg-white text-teal-800 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Futuros ({upcoming.length})
+            </button>
+          </div>
+        </div>
         <table className="w-full text-left text-xs tabular-nums">
           <thead className="border-b border-slate-200 bg-slate-50 text-[11px] uppercase text-slate-500">
             <tr>
-              <th className="px-4 py-3">Data</th>
+              <th className="px-4 py-3">Pagamento</th>
+              <th className="px-3 py-3">Data Com</th>
               <th className="px-3 py-3">Ativo</th>
               <th className="px-3 py-3">Tipo</th>
+              <th className="px-3 py-3">Status</th>
               <th className="px-3 py-3 text-right">Valor</th>
               <th className="px-4 py-3 text-right">Ação</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
+            {history.length === 0 && (
+              <tr>
+                <td colSpan={7} className="px-4 py-8 text-center text-xs text-slate-400">
+                  Nenhum provento nesta visualização.
+                </td>
+              </tr>
+            )}
             {history.map((d) => {
               const a = assetMap.get(d.asset_id);
+              const isFuture = d.date > today;
+              const dataComPending = Boolean(d.dataCom && d.dataCom > today);
               return (
-                <tr key={d.id} className="hover:bg-slate-50">
-                  <td className="px-4 py-2.5 font-mono-num text-slate-600">{formatDateBR(d.date)}</td>
+                <tr key={d.id} className={isFuture ? 'bg-teal-50/30 hover:bg-teal-50/60' : 'hover:bg-slate-50'}>
+                  <td className="px-4 py-2.5 font-mono-num text-slate-700">{formatDateBR(d.date)}</td>
+                  <td className="px-3 py-2.5 font-mono-num text-slate-500">
+                    {d.dataCom ? formatDateBR(d.dataCom) : '—'}
+                  </td>
                   <td className="px-3 py-2.5 font-mono-num font-bold text-slate-900">{a?.ticker || d.asset_id}</td>
                   <td className="px-3 py-2.5">
                     <span className="rounded-full bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-teal-800">
                       {d.type}
                     </span>
+                  </td>
+                  <td className="px-3 py-2.5">
+                    {isFuture ? (
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          dataComPending
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-sky-100 text-sky-800'
+                        }`}
+                      >
+                        {dataComPending ? 'Futuro · Data Com aberta' : 'Futuro · Provisionado'}
+                      </span>
+                    ) : (
+                      <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                        Recebido
+                      </span>
+                    )}
                   </td>
                   <td className="px-3 py-2.5 text-right font-mono-num font-semibold text-emerald-700">
                     {maskCurrency(d.value)}

@@ -109,13 +109,15 @@ export function computeConsolidatedPositions(params: {
     txByAsset.set(tx.asset_id, arr);
   }
 
+  const today = todayISO();
   const divByAsset = new Map<string, number>();
   for (const d of dividends) {
-    divByAsset.set(d.asset_id, (divByAsset.get(d.asset_id) || 0) + (Number(d.value) || 0));
+    if (d.date <= today) {
+      divByAsset.set(d.asset_id, (divByAsset.get(d.asset_id) || 0) + (Number(d.value) || 0));
+    }
   }
 
   const positions: ConsolidatedPosition[] = [];
-  const today = todayISO();
 
   for (const asset of assets) {
     const assetTxs = (txByAsset.get(asset.id) || []).slice().sort((a, b) => {
