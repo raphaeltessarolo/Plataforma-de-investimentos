@@ -22,7 +22,10 @@ function valuesMatch(a: number, b: number, checkJcpTax: boolean): boolean {
 }
 
 function absDaysDiff(isoA: string, isoB: string): number {
-  return Math.abs(daysBetween(isoA, isoB));
+  const a = new Date(isoA.slice(0, 10) + 'T00:00:00Z').getTime();
+  const b = new Date(isoB.slice(0, 10) + 'T00:00:00Z').getTime();
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 999999;
+  return Math.abs(Math.round((a - b) / 86_400_000));
 }
 
 export function buildDividendEventKey(params: {
@@ -97,16 +100,16 @@ export function findMatchingDividend(
     if (legacyExDate) return legacyExDate;
   }
 
-  // Layer 4: Reconcile an official B3 import against an earlier auto-captured future dividend
-  // whose payment date was anticipated (e.g., B3 originally listed 31/12 and company paid 23/11)
-  if (candidate.source === 'import') {
+  // Layer 4: Reconcile an official B3 import against an earlier auto-captured future stock dividend
+  // whose payment date was anticipated (requires known dataCom <= paymentDate and non-FII type so monthly FIIs never collide)
+  if (candidate.source === 'import' && candidate.type !== 'Rendimento') {
     const anticipated = pool.find((e) => {
-      if (e.source !== 'auto') return false;
+      if (e.source !== 'auto' || !e.dataCom || e.type === 'Rendimento') return false;
       if (!typesCompatible(e.type, candidate.type)) return false;
       if (!valuesMatch(e.value, candidate.value, isJcp(e.type, candidate.type))) return false;
       if (e.date <= candidate.date) return false;
       if (daysBetween(candidate.date, e.date) > 45) return false;
-      if (e.dataCom && e.dataCom > candidate.date) return false;
+      if (e.dataCom > candidate.date) return false;
       return true;
     });
     if (anticipated) return anticipated;
