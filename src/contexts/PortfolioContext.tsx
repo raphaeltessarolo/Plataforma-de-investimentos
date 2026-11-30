@@ -903,7 +903,7 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
         targets: partial.targets ? { ...prev.targets, ...partial.targets } : prev.targets,
       };
       if (useFirestore && db && user) {
-        setDoc(doc(db, 'users', user.uid, 'settings', 'general'), merged, { merge: true }).catch(() => {});
+        setDoc(doc(db, 'users', user.uid, 'settings', 'general'), stripUndefined(merged)).catch(() => {});
       }
       return merged;
     });
