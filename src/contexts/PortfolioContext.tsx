@@ -891,12 +891,35 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
     };
   }, [summary, effectiveExchangeRate, settings.targets, activePositions]);
 
+  const liveSyncStats = useMemo<FirestoreSyncStats>(
+    () => ({
+      ...syncStats,
+      assets: assets.length,
+      transactions: transactions.length,
+      brokers: brokers.length,
+      dividends: dividends.length,
+      emergencyExpenses: emergencyExpenses.length,
+      plannedIncomes: plannedIncomes.length,
+      fundamentals: fundamentalsWatchlist.length,
+    }),
+    [
+      syncStats,
+      assets.length,
+      transactions.length,
+      brokers.length,
+      dividends.length,
+      emergencyExpenses.length,
+      plannedIncomes.length,
+      fundamentalsWatchlist.length,
+    ]
+  );
+
   return (
     <PortfolioContext.Provider
       value={{
         loading,
         firestoreError,
-        syncStats,
+        syncStats: liveSyncStats,
         reloadPortfolio: () => setReloadTick((t) => t + 1),
         assets,
         transactions,

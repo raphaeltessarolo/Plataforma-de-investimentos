@@ -87,8 +87,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
     notify,
   } = useUI();
   const { status, loading: quotesLoading, lastUpdated, usdBrl, fixedIncomeRates, refreshQuotes } = useQuotes();
-  const { assets, loading: portfolioLoading, syncStats, firestoreError, reloadPortfolio } = usePortfolio();
-  const { user, logout, isFirebaseEnabled, firebaseConfig, setFirebaseModalOpen, signInWithGoogle } = useAuth();
+  const { assets, firestoreError, reloadPortfolio } = usePortfolio();
+  const { user, logout, isFirebaseEnabled, setFirebaseModalOpen, signInWithGoogle } = useAuth();
 
   const handleRefreshQuotes = async () => {
     await refreshQuotes(
@@ -343,24 +343,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   Revisar config Firebase
                 </button>
               </div>
-            </div>
-          </div>
-        )}
-
-        {!user?.isDemo && !firestoreError && !portfolioLoading && syncStats.source === 'firestore' && syncStats.assets === 0 && syncStats.transactions === 0 && (
-          <div className="border-b border-teal-200 bg-teal-50 px-4 py-2.5 text-xs text-teal-950 sm:px-6">
-            <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2">
-              <span>
-                <strong>Conectado ao Firebase ({user?.email})</strong>, mas nenhum ativo foi encontrado no banco{' '}
-                <code>{firebaseConfig?.firestoreDatabaseId || '(default)'}</code>. Se sua carteira antiga estava em um banco Firestore nomeado do AI Studio (ex: <code>ai-studio-...</code>), informe o <strong>Firestore Database ID</strong>.
-              </span>
-              <button
-                type="button"
-                onClick={() => setFirebaseModalOpen(true)}
-                className="rounded-md bg-teal-700 px-3 py-1 text-[11px] font-semibold text-white hover:bg-teal-800"
-              >
-                Informar Database ID
-              </button>
             </div>
           </div>
         )}

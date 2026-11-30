@@ -234,6 +234,7 @@ export function TransactionsPage() {
             onChange={(e) => setBrokerId(e.target.value)}
             className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs"
           >
+            {brokers.length === 0 && <option value="">Sem corretora (opcional)</option>}
             {brokers.map((b) => (
               <option key={b.id} value={b.id}>{b.name}</option>
             ))}
