@@ -29,6 +29,7 @@ export interface Asset {
   taxExempt?: boolean; // LCI/LCA/CRI/CRA/Debênture Incentivada
   institution?: string;
   tesouroTitle?: string;
+  manualPriceOverride?: boolean; // Quando true, usa currentPrice manual em vez de Tesouro/BCB automático
   createdAt?: string;
 }
 
@@ -132,9 +133,12 @@ export interface TesouroTitle {
   indexer: FixedIncomeIndexer;
   rateLabel: string;
   annualRate: number;
-  unitPrice: number;
+  unitPrice: number; // PU Venda (Resgate — marcação a mercado real)
+  buyPrice?: number; // PU Compra
   minInvestment: number;
   maturityDate: string;
+  baseDate?: string; // YYYY-MM-DD (Data Base Tesouro Nacional)
+  source?: string;
 }
 
 export interface FundamentalsData {
@@ -284,6 +288,8 @@ export interface ConsolidatedPosition {
   fixedIncomeNetBRL?: number;
   fixedIncomeTaxBRL?: number;
   fixedIncomeTaxRate?: number;
+  pricingSource?: 'live-quote' | 'tesouro-oficial' | 'cdb-bcb-auto' | 'manual';
+  tesouroBaseDate?: string;
   ceilingPrice?: number;
   belowCeiling?: boolean;
 }

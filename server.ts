@@ -188,9 +188,10 @@ async function startServer() {
     }
   });
 
-  app.get('/api/tesouro-direto/titulos', async (_req, res) => {
+  app.get('/api/tesouro-direto/titulos', async (req, res) => {
     try {
-      const titulos = await fetchTesouroDiretoTitles();
+      const force = req.query.force === 'true';
+      const titulos = await fetchTesouroDiretoTitles(force);
       res.json({ titulos, updatedAt: new Date().toISOString() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Erro ao buscar Tesouro Direto' });
@@ -409,6 +410,9 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[InvestDash] Server listening on http://localhost:${PORT} (${isProd ? 'production' : 'development'})`);
+    // Background warm-up of official Tesouro Transparente CSV & BCB rates
+    fetchTesouroDiretoTitles().catch(() => {});
+    fetchBCBFixedIncomeRates().catch(() => {});
   });
 }
 

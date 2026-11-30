@@ -414,77 +414,146 @@ export async function fetchBCBFixedIncomeRates() {
   return data;
 }
 
-// Tesouro Transparente API
+// Tesouro Transparente Official Open Data CSV (updated daily by Secretaria do Tesouro Nacional)
+const TESOURO_TRANSPARENTE_CSV_URL =
+  'https://www.tesourotransparente.gov.br/ckan/dataset/df56aa42-484a-4a59-8184-7676580c81e3/resource/796d2059-14e9-44e3-80c9-2d9e30b405c1/download/PrecoTaxaTesouroDireto.csv';
+
+const TESOURO_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 horas
 let cachedTesouro: { data: any[]; ts: number } | null = null;
+let tesouroFetchInFlight: Promise<any[]> | null = null;
 
 const FALLBACK_TESOURO = [
-  { code: 'TESOURO-SELIC-2029', name: 'Tesouro Selic 2029', indexer: 'SELIC', rateLabel: 'SELIC + 0,12%', annualRate: 0.12, unitPrice: 15842.3, minInvestment: 158.42, maturityDate: '2029-03-01' },
-  { code: 'TESOURO-SELIC-2031', name: 'Tesouro Selic 2031', indexer: 'SELIC', rateLabel: 'SELIC + 0,15%', annualRate: 0.15, unitPrice: 15690.1, minInvestment: 156.9, maturityDate: '2031-03-01' },
-  { code: 'TESOURO-PRE-2028', name: 'Tesouro Prefixado 2028', indexer: 'PRE', rateLabel: '13,95% a.a.', annualRate: 13.95, unitPrice: 742.15, minInvestment: 37.1, maturityDate: '2028-01-01' },
-  { code: 'TESOURO-PRE-2032', name: 'Tesouro Prefixado 2032', indexer: 'PRE', rateLabel: '14,20% a.a.', annualRate: 14.2, unitPrice: 486.4, minInvestment: 34.04, maturityDate: '2032-01-01' },
-  { code: 'TESOURO-IPCA-2029', name: 'Tesouro IPCA+ 2029', indexer: 'IPCA', rateLabel: 'IPCA + 7,15%', annualRate: 7.15, unitPrice: 3420.8, minInvestment: 34.2, maturityDate: '2029-05-15' },
-  { code: 'TESOURO-IPCA-2035', name: 'Tesouro IPCA+ 2035', indexer: 'IPCA', rateLabel: 'IPCA + 6,85%', annualRate: 6.85, unitPrice: 2350.6, minInvestment: 47.01, maturityDate: '2035-05-15' },
-  { code: 'TESOURO-IPCA-2045', name: 'Tesouro IPCA+ 2045', indexer: 'IPCA', rateLabel: 'IPCA + 6,78%', annualRate: 6.78, unitPrice: 1218.5, minInvestment: 36.55, maturityDate: '2045-05-15' },
-  { code: 'TESOURO-RENDA-2050', name: 'Tesouro RendA+ 2050', indexer: 'IPCA', rateLabel: 'IPCA + 6,72%', annualRate: 6.72, unitPrice: 842.3, minInvestment: 33.69, maturityDate: '2050-12-15' },
+  { code: 'TESOURO-SELIC-2029', name: 'Tesouro Selic 2029', indexer: 'SELIC', rateLabel: 'SELIC + 0,07%', annualRate: 0.07, unitPrice: 20355.49, buyPrice: 20370.49, minInvestment: 203.7, maturityDate: '2029-03-01', source: 'referência' },
+  { code: 'TESOURO-SELIC-2031', name: 'Tesouro Selic 2031', indexer: 'SELIC', rateLabel: 'SELIC + 0,12%', annualRate: 0.12, unitPrice: 20280.9, buyPrice: 20299.92, minInvestment: 202.99, maturityDate: '2031-03-01', source: 'referência' },
+  { code: 'TESOURO-PRE-2029', name: 'Tesouro Prefixado 2029', indexer: 'PRE', rateLabel: '13,85% a.a.', annualRate: 13.85, unitPrice: 763.98, buyPrice: 766.05, minInvestment: 38.3, maturityDate: '2029-01-01', source: 'referência' },
+  { code: 'TESOURO-PRE-2031', name: 'Tesouro Prefixado 2031', indexer: 'PRE', rateLabel: '13,99% a.a.', annualRate: 13.99, unitPrice: 587.38, buyPrice: 590.2, minInvestment: 35.41, maturityDate: '2031-01-01', source: 'referência' },
+  { code: 'TESOURO-IPCA-2029', name: 'Tesouro IPCA+ 2029', indexer: 'IPCA', rateLabel: 'IPCA + 7,04%', annualRate: 7.04, unitPrice: 4049.41, buyPrice: 4062.95, minInvestment: 40.63, maturityDate: '2029-05-15', source: 'referência' },
+  { code: 'TESOURO-IPCA-2035', name: 'Tesouro IPCA+ 2035', indexer: 'IPCA', rateLabel: 'IPCA + 7,34%', annualRate: 7.34, unitPrice: 2635.34, buyPrice: 2661.87, minInvestment: 39.92, maturityDate: '2035-05-15', source: 'referência' },
+  { code: 'TESOURO-IPCA-2050', name: 'Tesouro IPCA+ 2050', indexer: 'IPCA', rateLabel: 'IPCA + 7,10%', annualRate: 7.1, unitPrice: 949.11, buyPrice: 975.11, minInvestment: 39.0, maturityDate: '2050-08-15', source: 'referência' },
 ];
 
-export async function fetchTesouroDiretoTitles() {
-  if (cachedTesouro && Date.now() - cachedTesouro.ts < 30 * 60 * 1000) {
+function buildTesouroCode(tipo: string, year: string): string {
+  const upper = tipo.toUpperCase();
+  const hasJuros = upper.includes('JUROS');
+  const short = upper.includes('SELIC')
+    ? 'SELIC'
+    : upper.includes('RENDA')
+    ? 'RENDA'
+    : upper.includes('EDUCA')
+    ? 'EDUCA'
+    : upper.includes('IPCA')
+    ? 'IPCA'
+    : upper.includes('IGPM')
+    ? 'IGPM'
+    : 'PRE';
+  return `TESOURO-${short}${hasJuros ? '-JS' : ''}-${year}`;
+}
+
+async function downloadAndParseTesouroCSV(): Promise<any[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 35000);
+  try {
+    const resp = await fetch(TESOURO_TRANSPARENTE_CSV_URL, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    });
+    clearTimeout(timer);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+    const text = await resp.text();
+    const lines = text.split(/\r?\n/);
+    const latestByKey = new Map<string, any>();
+
+    const toISO = (br: string) => {
+      const p = br.split('/');
+      return p.length === 3 ? `${p[2]}-${p[1]}-${p[0]}` : br;
+    };
+    const toNum = (s: string) => parseFloat(String(s || '0').replace(',', '.')) || 0;
+
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line) continue;
+      const cols = line.split(';');
+      if (cols.length < 7) continue;
+
+      const [tipo, venc, dataBase, taxaCompra, taxaVenda, puCompra, puVenda] = cols;
+      const maturityDate = toISO(venc);
+      const baseDate = toISO(dataBase);
+      const year = maturityDate.slice(0, 4);
+      const key = `${tipo}|${maturityDate}`;
+      const prev = latestByKey.get(key);
+
+      if (!prev || baseDate > prev.baseDate) {
+        const upper = tipo.toUpperCase();
+        const indexer = upper.includes('SELIC')
+          ? 'SELIC'
+          : upper.includes('IPCA') || upper.includes('RENDA') || upper.includes('EDUCA') || upper.includes('IGPM')
+          ? 'IPCA'
+          : 'PRE';
+        const sellRate = toNum(taxaVenda);
+        const buyRate = toNum(taxaCompra);
+        const rateUsed = sellRate > 0 ? sellRate : buyRate;
+        const unitPriceSell = toNum(puVenda);
+        const unitPriceBuy = toNum(puCompra);
+        const effectivePU = unitPriceSell > 0 ? unitPriceSell : unitPriceBuy;
+        const rateLabel =
+          indexer === 'PRE'
+            ? `${rateUsed.toFixed(2).replace('.', ',')}% a.a.`
+            : `${indexer} + ${rateUsed.toFixed(2).replace('.', ',')}%`;
+
+        latestByKey.set(key, {
+          code: buildTesouroCode(tipo, year),
+          name: `${tipo} ${year}`,
+          indexer,
+          rateLabel,
+          annualRate: rateUsed,
+          unitPrice: effectivePU,
+          buyPrice: unitPriceBuy,
+          minInvestment: Number(Math.max(30, (unitPriceBuy || effectivePU) * 0.01).toFixed(2)),
+          maturityDate,
+          baseDate,
+          source: 'Tesouro Transparente',
+        });
+      }
+    }
+
+    const todayYear = new Date().getFullYear();
+    const cutoffMaturity = `${todayYear}-01-01`;
+    const parsed = Array.from(latestByKey.values())
+      .filter((t) => t.maturityDate >= cutoffMaturity && t.unitPrice > 0)
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    if (parsed.length > 0) {
+      cachedTesouro = { data: parsed, ts: Date.now() };
+      return parsed;
+    }
+  } catch {
+    clearTimeout(timer);
+  }
+  return cachedTesouro?.data || FALLBACK_TESOURO;
+}
+
+export async function fetchTesouroDiretoTitles(force = false) {
+  if (!force && cachedTesouro && Date.now() - cachedTesouro.ts < TESOURO_CACHE_TTL_MS) {
     return cachedTesouro.data;
   }
 
-  try {
-    const controller = new AbortController();
-    const t = setTimeout(() => controller.abort(), 3500);
-    const resp = await fetch(
-      'https://www.tesourodireto.com.br/json/br/com/b3/tesourodireto/service/api/treasurybondsinfo.json',
-      { signal: controller.signal }
-    );
-    clearTimeout(t);
-    if (resp.ok) {
-      const json: any = await resp.json();
-      const list = json?.response?.TrsrBdTradgList || [];
-      if (Array.isArray(list) && list.length > 0) {
-        const parsed = list
-          .filter((item: any) => item?.TrsrBd?.untrInvstmtVal > 0)
-          .slice(0, 20)
-          .map((item: any) => {
-            const bd = item.TrsrBd;
-            const name: string = bd.nm || 'Tesouro';
-            const upper = name.toUpperCase();
-            const indexer = upper.includes('SELIC')
-              ? 'SELIC'
-              : upper.includes('IPCA') || upper.includes('RENDA') || upper.includes('EDUCA')
-              ? 'IPCA'
-              : 'PRE';
-            const annualRate = Number(bd.anulInvstmtRate || 0);
-            const rateLabel =
-              indexer === 'PRE'
-                ? `${annualRate.toFixed(2).replace('.', ',')}% a.a.`
-                : `${indexer} + ${annualRate.toFixed(2).replace('.', ',')}%`;
-            return {
-              code: name.toUpperCase().replace(/[^A-Z0-9]+/g, '-'),
-              name,
-              indexer,
-              rateLabel,
-              annualRate,
-              unitPrice: Number(bd.untrInvstmtVal || 0),
-              minInvestment: Number(bd.minInvstmtAmt || 30),
-              maturityDate: String(bd.mtrtyDt || '').slice(0, 10),
-            };
-          });
-        if (parsed.length > 0) {
-          cachedTesouro = { data: parsed, ts: Date.now() };
-          return parsed;
-        }
-      }
+  // If stale cache exists and not forced, trigger background refresh & return immediately
+  if (!force && cachedTesouro) {
+    if (!tesouroFetchInFlight) {
+      tesouroFetchInFlight = downloadAndParseTesouroCSV().finally(() => {
+        tesouroFetchInFlight = null;
+      });
     }
-  } catch {
-    // Fallback
+    return cachedTesouro.data;
   }
 
-  cachedTesouro = { data: FALLBACK_TESOURO, ts: Date.now() };
-  return FALLBACK_TESOURO;
+  if (!tesouroFetchInFlight) {
+    tesouroFetchInFlight = downloadAndParseTesouroCSV().finally(() => {
+      tesouroFetchInFlight = null;
+    });
+  }
+  return tesouroFetchInFlight;
 }
 
 export async function fetchFundamentalsForTicker(rawTicker: string, statementLtm?: any) {

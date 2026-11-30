@@ -205,6 +205,7 @@ export function TransactionsPage() {
     assets,
     brokers,
     transactions,
+    positions,
     upsertAsset,
     bulkUpsertAssets,
     upsertBroker,
@@ -234,6 +235,7 @@ export function TransactionsPage() {
 
   const assetMap = useMemo(() => new Map(assets.map((a) => [a.id, a])), [assets]);
   const brokerMap = useMemo(() => new Map(brokers.map((b) => [b.id, b])), [brokers]);
+  const positionMap = useMemo(() => new Map(positions.map((p) => [p.asset.id, p])), [positions]);
 
   const handleAddTx = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -259,8 +261,8 @@ export function TransactionsPage() {
   const handleInlinePriceUpdate = async (targetAssetId: string, newPrice: number) => {
     const a = assetMap.get(targetAssetId);
     if (!a || !Number.isFinite(newPrice) || newPrice <= 0) return;
-    await upsertAsset({ ...a, currentPrice: newPrice });
-    notify(`Preço manual de ${a.ticker} atualizado.`, 'success');
+    await upsertAsset({ ...a, currentPrice: newPrice, manualPriceOverride: true });
+    notify(`Preço manual de ${a.ticker} salvo (para voltar ao automático, abra o ativo em Meus Ativos).`, 'success');
   };
 
   // Batch Import Excel/CSV (B3 / Área do Investidor / CEI compatible)
@@ -736,10 +738,25 @@ export function TransactionsPage() {
               {filteredTxs.map((tx) => {
                 const a = assetMap.get(tx.asset_id);
                 const b = brokerMap.get(tx.broker_id);
+                const pos = positionMap.get(tx.asset_id);
                 const total = tx.quantity * tx.price + (tx.type === 'buy' ? tx.costs : -tx.costs);
                 const liveQuote = a ? quotes[a.ticker.toUpperCase()] : undefined;
-                const livePrice = liveQuote && liveQuote.price > 0 ? liveQuote.price : a?.currentPrice ?? 0;
-                const isLive = Boolean(liveQuote && liveQuote.price > 0);
+                const livePrice =
+                  pos && pos.currentPriceOriginal > 0
+                    ? pos.currentPriceOriginal
+                    : liveQuote && liveQuote.price > 0
+                    ? liveQuote.price
+                    : a?.currentPrice ?? 0;
+                const pricingSource = pos?.pricingSource || (liveQuote && liveQuote.price > 0 ? 'live-quote' : 'manual');
+                const isAuto = pricingSource !== 'manual';
+                const sourceTooltip =
+                  pricingSource === 'tesouro-oficial'
+                    ? `PU Oficial Tesouro Transparente${pos?.tesouroBaseDate ? ` (${formatDateBR(pos.tesouroBaseDate)})` : ''}`
+                    : pricingSource === 'cdb-bcb-auto'
+                    ? `Cálculo automático via BCB (${a?.indexer || 'CDI'} ${a?.indexerRate || 100}%)`
+                    : pricingSource === 'live-quote'
+                    ? `Cotação ao vivo (${liveQuote?.source || 'mercado'})`
+                    : 'Preço manual';
                 return (
                   <tr key={tx.id} className="hover:bg-slate-50">
                     <td className="px-4 py-2.5 font-mono-num text-slate-600">{formatDateBR(tx.date)}</td>
@@ -765,19 +782,19 @@ export function TransactionsPage() {
                       {a && (
                         <div className="inline-flex items-center justify-end gap-1.5">
                           <span
-                            title={isLive ? `Cotação ao vivo (${liveQuote?.source || 'mercado'})` : 'Preço manual / referência'}
-                            className={`h-2 w-2 rounded-full ${isLive ? 'bg-emerald-500' : 'bg-slate-300'}`}
+                            title={sourceTooltip}
+                            className={`h-2 w-2 rounded-full ${isAuto ? 'bg-emerald-500' : 'bg-amber-400'}`}
                           />
                           <input
-                            key={`${a.id}-${livePrice}`}
+                            key={`${a.id}-${livePrice.toFixed(2)}`}
                             type="number"
                             step="0.01"
                             defaultValue={Number(livePrice.toFixed(2))}
                             onBlur={(e) => {
                               const val = Number(e.target.value);
-                              if (val > 0 && Math.abs(val - livePrice) > 0.001) handleInlinePriceUpdate(a.id, val);
+                              if (val > 0 && Math.abs(val - livePrice) > 0.009) handleInlinePriceUpdate(a.id, val);
                             }}
-                            className="w-24 rounded border border-slate-200 px-2 py-1 text-right font-mono-num text-xs focus:border-teal-500 focus:outline-none"
+                            className="w-28 rounded border border-slate-200 px-2 py-1 text-right font-mono-num text-xs focus:border-teal-500 focus:outline-none"
                           />
                         </div>
                       )}

@@ -129,8 +129,23 @@ export function WatchlistPage() {
                   <td className="px-3 py-3 text-right font-mono-num text-slate-600">
                     {maskCurrency(pos.averagePrice, pos.asset.currency)}
                   </td>
-                  <td className="px-3 py-3 text-right font-mono-num font-semibold text-slate-900">
-                    {maskCurrency(pos.currentPriceOriginal, pos.asset.currency)}
+                  <td className="px-3 py-3 text-right font-mono-num">
+                    <div className="font-semibold text-slate-900">
+                      {maskCurrency(pos.currentPriceOriginal, pos.asset.currency)}
+                    </div>
+                    <div
+                      className={`text-[10px] font-medium ${
+                        pos.pricingSource === 'manual' ? 'text-amber-600' : 'text-emerald-700'
+                      }`}
+                    >
+                      {pos.pricingSource === 'tesouro-oficial'
+                        ? 'Tesouro Oficial'
+                        : pos.pricingSource === 'cdb-bcb-auto'
+                        ? `Auto (${pos.asset.indexer || 'CDI'})`
+                        : pos.pricingSource === 'live-quote'
+                        ? 'Ao vivo'
+                        : 'Manual'}
+                    </div>
                   </td>
                   <td className="px-3 py-3 text-right font-mono-num">
                     {pos.ceilingPrice ? (

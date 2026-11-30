@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { FixedIncomeRates, QuoteData, TesouroTitle } from '../types';
 
-const CACHE_KEY = 'investdash_quotes_cache_v3';
+const CACHE_KEY = 'investdash_quotes_cache_v4';
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutos
 
 interface QuotesContextValue {
@@ -105,7 +105,7 @@ export function QuotesProvider({ children }: { children: React.ReactNode }) {
           body: JSON.stringify({ tickers: normalized, force }),
         }),
         fetch('/api/fixed-income/rates'),
-        fetch('/api/tesouro-direto/titulos'),
+        fetch(`/api/tesouro-direto/titulos${force ? '?force=true' : ''}`),
       ]);
 
       let nextQuotes = quotes;

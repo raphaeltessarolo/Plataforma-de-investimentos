@@ -109,6 +109,7 @@ function normalizeAssetDoc(docId: string, raw: any): { asset: Asset; aliasKeys: 
     taxExempt: raw.taxExempt ?? raw.tax_exempt ?? undefined,
     institution: raw.institution ?? undefined,
     tesouroTitle: raw.tesouroTitle ?? raw.tesouro_title ?? undefined,
+    manualPriceOverride: Boolean(raw.manualPriceOverride ?? raw.manual_price_override ?? false),
     createdAt: raw.createdAt ?? raw.created_at ?? undefined,
   };
 
@@ -248,7 +249,7 @@ const PortfolioContext = createContext<PortfolioContextValue | null>(null);
 
 export function PortfolioProvider({ children }: { children: React.ReactNode }) {
   const { user, isFirebaseEnabled } = useAuth();
-  const { quotes, usdBrl, fixedIncomeRates, refreshQuotes } = useQuotes();
+  const { quotes, usdBrl, fixedIncomeRates, tesouroTitles, refreshQuotes } = useQuotes();
 
   const [loading, setLoading] = useState(true);
   const [reloadTick, setReloadTick] = useState(0);
@@ -620,11 +621,12 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
         transactions,
         dividends,
         quotes,
+        tesouroTitles,
         exchangeRate: effectiveExchangeRate,
         fixedIncomeRates,
         ceilingPrices: settings.targets.ceilingPrices,
       }),
-    [assets, transactions, dividends, quotes, effectiveExchangeRate, fixedIncomeRates, settings.targets.ceilingPrices]
+    [assets, transactions, dividends, quotes, tesouroTitles, effectiveExchangeRate, fixedIncomeRates, settings.targets.ceilingPrices]
   );
 
   const activePositions = useMemo(() => positions.filter((p) => p.quantity > 0.000001), [positions]);

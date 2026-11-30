@@ -5,10 +5,62 @@ import {
   FixedIncomeRates,
   PerformancePeriod,
   QuoteData,
+  TesouroTitle,
   Transaction,
 } from '../types';
-import { calculateFixedIncomeValuation } from './fixedIncomeEngine';
+import { calculateFixedIncomeValuation, getRegressiveIRRate } from './fixedIncomeEngine';
+import { daysBetween, todayISO } from './formatters';
 import { computeTWRSeries, getPeriodStartDate, TWRDataPoint } from './twrEngine';
+
+function normText(s?: string): string {
+  return String(s || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+export function matchLiveTesouroTitle(asset: Asset, tesouroTitles: TesouroTitle[]): TesouroTitle | undefined {
+  if (!tesouroTitles || tesouroTitles.length === 0) return undefined;
+  const upperTicker = asset.ticker.trim().toUpperCase();
+  const isTesouro =
+    upperTicker.startsWith('TESOURO') ||
+    Boolean(asset.tesouroTitle) ||
+    normText(asset.name).startsWith('tesouro');
+  if (!isTesouro) return undefined;
+
+  const byCode = tesouroTitles.find((t) => t.code.toUpperCase() === upperTicker);
+  if (byCode) return byCode;
+
+  const targetName = normText(asset.tesouroTitle || asset.name);
+  const byExactName = tesouroTitles.find((t) => normText(t.name) === targetName);
+  if (byExactName) return byExactName;
+
+  // Match by bond family + maturity year (e.g. "Tesouro Selic 2031" or "Tesouro IPCA+ 2050")
+  const yearMatch = (asset.tesouroTitle || asset.name || upperTicker).match(/(20\d{2})/);
+  const year = yearMatch ? yearMatch[1] : asset.maturityDate?.slice(0, 4) || '';
+  if (!year) return undefined;
+
+  const hasJuros = targetName.includes('juros') || upperTicker.includes('-JS-');
+  const family = targetName.includes('selic') || upperTicker.includes('SELIC')
+    ? 'selic'
+    : targetName.includes('renda') || upperTicker.includes('RENDA')
+    ? 'renda'
+    : targetName.includes('educa') || upperTicker.includes('EDUCA')
+    ? 'educa'
+    : targetName.includes('ipca') || upperTicker.includes('IPCA')
+    ? 'ipca'
+    : targetName.includes('pre') || upperTicker.includes('PRE')
+    ? 'prefixado'
+    : '';
+  if (!family) return undefined;
+
+  return tesouroTitles.find((t) => {
+    const tn = normText(t.name);
+    const tHasJuros = tn.includes('juros');
+    return tn.includes(family) && t.name.includes(year) && tHasJuros === hasJuros;
+  });
+}
 
 export interface PortfolioSummaryMetrics {
   totalNetWorthBRL: number;
@@ -33,6 +85,7 @@ export function computeConsolidatedPositions(params: {
   transactions: Transaction[];
   dividends: Dividend[];
   quotes: Record<string, QuoteData>;
+  tesouroTitles?: TesouroTitle[];
   exchangeRate: number;
   fixedIncomeRates: FixedIncomeRates;
   ceilingPrices?: Record<string, number>;
@@ -42,6 +95,7 @@ export function computeConsolidatedPositions(params: {
     transactions,
     dividends,
     quotes,
+    tesouroTitles = [],
     exchangeRate,
     fixedIncomeRates,
     ceilingPrices = {},
@@ -61,6 +115,7 @@ export function computeConsolidatedPositions(params: {
   }
 
   const positions: ConsolidatedPosition[] = [];
+  const today = todayISO();
 
   for (const asset of assets) {
     const assetTxs = (txByAsset.get(asset.id) || []).slice().sort((a, b) => {
@@ -74,6 +129,8 @@ export function computeConsolidatedPositions(params: {
     let realizedPnlOriginal = 0;
     let firstBuyDate: string | undefined;
     const brokerDistribution: Record<string, number> = {};
+    // Track FIFO lots for accurate CDB/Tesouro daily accrual & IR brackets
+    const fifoLots: Array<{ date: string; qty: number; unitCost: number }> = [];
 
     for (const tx of assetTxs) {
       const q = Number(tx.quantity) || 0;
@@ -82,8 +139,10 @@ export function computeConsolidatedPositions(params: {
 
       if (tx.type === 'buy') {
         if (!firstBuyDate) firstBuyDate = tx.date;
-        totalCost += q * p + c;
+        const lotCost = q * p + c;
+        totalCost += lotCost;
         qty += q;
+        if (q > 0) fifoLots.push({ date: tx.date, qty: q, unitCost: lotCost / q });
         brokerDistribution[tx.broker_id] = (brokerDistribution[tx.broker_id] || 0) + q;
       } else if (tx.type === 'sell') {
         const avgBefore = qty > 0 ? totalCost / qty : 0;
@@ -93,6 +152,17 @@ export function computeConsolidatedPositions(params: {
           realizedPnlOriginal += matchedProceeds - avgBefore * sellQty;
           totalCost = Math.max(0, totalCost - avgBefore * sellQty);
         }
+        // Consume FIFO lots
+        let remainingSell = q;
+        while (remainingSell > 1e-9 && fifoLots.length > 0) {
+          if (fifoLots[0].qty <= remainingSell + 1e-9) {
+            remainingSell -= fifoLots[0].qty;
+            fifoLots.shift();
+          } else {
+            fifoLots[0].qty -= remainingSell;
+            remainingSell = 0;
+          }
+        }
         qty = Math.max(0, qty - q);
         brokerDistribution[tx.broker_id] = Math.max(0, (brokerDistribution[tx.broker_id] || 0) - q);
       }
@@ -101,14 +171,15 @@ export function computeConsolidatedPositions(params: {
     const avgPrice = qty > 0 ? totalCost / qty : 0;
     const fx = asset.currency === 'USD' ? exchangeRate : 1;
 
-    // Determine live or theoretical current price (never allow 0 to mask a positive avgPrice)
+    // Determine live or theoretical current price
     const quote = quotes[asset.ticker.toUpperCase()];
+    const liveTesouro = !asset.manualPriceOverride ? matchLiveTesouroTitle(asset, tesouroTitles) : undefined;
     const isFixedIncome =
       asset.category === 'Renda Fixa' ||
-      (asset.category === 'Reserva de Emergência' && Boolean(asset.indexer));
+      (asset.category === 'Reserva de Emergência' && (Boolean(asset.indexer) || Boolean(liveTesouro)));
 
     let currentPriceOriginal =
-      quote?.price && quote.price > 0
+      !asset.manualPriceOverride && quote?.price && quote.price > 0
         ? quote.price
         : asset.currentPrice && asset.currentPrice > 0
         ? asset.currentPrice
@@ -118,20 +189,74 @@ export function computeConsolidatedPositions(params: {
     let fixedIncomeNetBRL: number | undefined;
     let fixedIncomeTaxBRL: number | undefined;
     let fixedIncomeTaxRate: number | undefined;
+    let pricingSource: ConsolidatedPosition['pricingSource'] =
+      !asset.manualPriceOverride && quote?.price && quote.price > 0 ? 'live-quote' : 'manual';
+    let tesouroBaseDate: string | undefined;
 
-    if (isFixedIncome && qty > 0 && totalCost > 0) {
-      const val = calculateFixedIncomeValuation(
-        asset,
-        totalCost * fx,
-        fixedIncomeRates,
-        firstBuyDate || asset.issueDate
-      );
-      fixedIncomeGrossBRL = val.grossValue;
-      fixedIncomeNetBRL = val.netValue;
-      fixedIncomeTaxBRL = val.taxAmount;
-      fixedIncomeTaxRate = val.taxRate;
-      currentValueOriginal = val.netValue / fx;
+    if (!asset.manualPriceOverride && liveTesouro && liveTesouro.unitPrice > 0 && qty > 0) {
+      // Tier 1: Official daily Tesouro Transparente mark-to-market PU Venda (Resgate)
+      const grossBRL = qty * liveTesouro.unitPrice;
+      let totalTaxBRL = 0;
+      if (fifoLots.length > 0) {
+        for (const lot of fifoLots) {
+          const lotGross = lot.qty * liveTesouro.unitPrice;
+          const lotCost = lot.qty * lot.unitCost;
+          const lotProfit = Math.max(0, lotGross - lotCost);
+          const irRate = getRegressiveIRRate(daysBetween(lot.date, today), Boolean(asset.taxExempt));
+          totalTaxBRL += lotProfit * irRate;
+        }
+      } else {
+        const profit = Math.max(0, grossBRL - totalCost * fx);
+        const irRate = getRegressiveIRRate(daysBetween(firstBuyDate || asset.issueDate || today, today), Boolean(asset.taxExempt));
+        totalTaxBRL = profit * irRate;
+      }
+
+      const netBRL = grossBRL - totalTaxBRL;
+      const totalProfit = Math.max(0, grossBRL - totalCost * fx);
+      fixedIncomeGrossBRL = grossBRL;
+      fixedIncomeNetBRL = netBRL;
+      fixedIncomeTaxBRL = totalTaxBRL;
+      fixedIncomeTaxRate = totalProfit > 0 ? totalTaxBRL / totalProfit : 0.15;
+      currentPriceOriginal = liveTesouro.unitPrice;
+      currentValueOriginal = netBRL / fx;
+      pricingSource = 'tesouro-oficial';
+      tesouroBaseDate = liveTesouro.baseDate;
+    } else if (!asset.manualPriceOverride && isFixedIncome && asset.indexer && qty > 0 && totalCost > 0) {
+      // Tier 2: CDB / LCI / LCA / CRI / CRA / Renda Fixa automatic daily BCB accrual (FIFO lot-by-lot)
+      let grossBRL = 0;
+      let netBRL = 0;
+      let taxBRL = 0;
+      if (fifoLots.length > 0) {
+        for (const lot of fifoLots) {
+          const lotInvestedBRL = lot.qty * lot.unitCost * fx;
+          const val = calculateFixedIncomeValuation(asset, lotInvestedBRL, fixedIncomeRates, lot.date, today);
+          grossBRL += val.grossValue;
+          netBRL += val.netValue;
+          taxBRL += val.taxAmount;
+        }
+      } else {
+        const val = calculateFixedIncomeValuation(
+          asset,
+          totalCost * fx,
+          fixedIncomeRates,
+          firstBuyDate || asset.issueDate,
+          today
+        );
+        grossBRL = val.grossValue;
+        netBRL = val.netValue;
+        taxBRL = val.taxAmount;
+      }
+
+      const totalProfit = Math.max(0, grossBRL - totalCost * fx);
+      fixedIncomeGrossBRL = grossBRL;
+      fixedIncomeNetBRL = netBRL;
+      fixedIncomeTaxBRL = taxBRL;
+      fixedIncomeTaxRate = totalProfit > 0 ? taxBRL / totalProfit : asset.taxExempt ? 0 : 0.15;
+      currentValueOriginal = netBRL / fx;
       currentPriceOriginal = qty > 0 ? currentValueOriginal / qty : currentPriceOriginal;
+      pricingSource = 'cdb-bcb-auto';
+    } else if (isFixedIncome && qty > 0) {
+      pricingSource = 'manual';
     }
 
     const totalCostBRL = totalCost * fx;
@@ -169,6 +294,8 @@ export function computeConsolidatedPositions(params: {
       fixedIncomeNetBRL,
       fixedIncomeTaxBRL,
       fixedIncomeTaxRate,
+      pricingSource,
+      tesouroBaseDate,
       ceilingPrice,
       belowCeiling,
     });
