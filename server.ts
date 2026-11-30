@@ -13,6 +13,7 @@ import {
   fetchTesouroDiretoTitles,
   searchMarketTickers,
 } from './server/marketService.js';
+import { getBinanceServerStatus, syncBinanceAccount } from './server/binanceService.js';
 import {
   getOrIngestCompanyBundle,
   publishStatement,
@@ -214,6 +215,25 @@ async function startServer() {
       res.json({ dividends });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Erro ao capturar proventos automáticos' });
+    }
+  });
+
+  app.get('/api/binance/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.json(getBinanceServerStatus());
+  });
+
+  app.post('/api/binance/sync', async (req, res) => {
+    try {
+      const result = await syncBinanceAccount({
+        apiKey: typeof req.body?.apiKey === 'string' ? req.body.apiKey : undefined,
+        apiSecret: typeof req.body?.apiSecret === 'string' ? req.body.apiSecret : undefined,
+        includeStablecoins: req.body?.includeStablecoins !== false,
+        includeDust: Boolean(req.body?.includeDust),
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ ok: false, errorCode: 'API_ERROR', error: err?.message || 'Erro ao sincronizar Binance' });
     }
   });
 

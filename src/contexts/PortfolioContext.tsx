@@ -172,6 +172,7 @@ function normalizeTxDoc(
       quantity: parseLocalizedNumber(raw.quantity ?? raw.qty ?? raw.quantidade ?? raw.qtd ?? 0),
       price: parseLocalizedNumber(raw.price ?? raw.unitPrice ?? raw.preco ?? raw.valorUnitario ?? 0),
       costs: parseLocalizedNumber(raw.costs ?? raw.fees ?? raw.tax ?? raw.custos ?? raw.taxas ?? 0),
+      ...(raw.externalId ? { externalId: String(raw.externalId) } : {}),
     },
     rawTickerHint: raw.ticker || raw.symbol || raw.ativo || (refUpper && !/^\d+$/.test(refUpper) ? refUpper : undefined),
     rawNameHint: raw.assetName || raw.asset_name || raw.nome,

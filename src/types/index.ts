@@ -42,6 +42,7 @@ export interface Transaction {
   quantity: number;
   price: number;
   costs: number;
+  externalId?: string; // ID externo opcional (ex: Binance orderId/tradeId) para anti-duplicação
 }
 
 export interface Broker {

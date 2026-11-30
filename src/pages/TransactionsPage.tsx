@@ -1,13 +1,15 @@
 import React, { useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
 import Papa from 'papaparse';
-import { Plus, Trash2, Upload, RotateCcw, Search, Loader2 } from 'lucide-react';
+import { Plus, Trash2, Upload, RotateCcw, Search, Loader2, Coins } from 'lucide-react';
 import { Asset, AssetCategory, Broker } from '../types';
 import { usePortfolio } from '../contexts/PortfolioContext';
 import { useQuotes } from '../contexts/QuotesContext';
 import { useUI } from '../contexts/UIContext';
 import { formatDateBR, formatQuantity, todayISO, uid } from '../utils/formatters';
 import { inferAssetSector } from '../utils/sectorCatalog';
+import { isBinanceSpreadsheet, parseBinanceSpreadsheet } from '../utils/binanceImport';
+import { BinanceSyncModal } from '../components/BinanceSyncModal';
 
 const B3_ETF_TICKERS = new Set([
   'BOVA11', 'IVVB11', 'SMAL11', 'GOLD11', 'HASH11', 'QBTC11', 'QETH11', 'WRLD11',
@@ -214,6 +216,7 @@ export function TransactionsPage() {
     deleteTransaction,
     resetTransactions,
     updateSettings,
+    effectiveExchangeRate,
   } = usePortfolio();
   const { quotes, tesouroTitles, refreshQuotes } = useQuotes();
   const { maskCurrency, notify } = useUI();
@@ -228,6 +231,7 @@ export function TransactionsPage() {
 
   const [skipFuturesOnImport, setSkipFuturesOnImport] = useState(true);
   const [importing, setImporting] = useState(false);
+  const [showBinanceModal, setShowBinanceModal] = useState(false);
 
   const [filterSearch, setFilterSearch] = useState('');
   const [filterType, setFilterType] = useState<'all' | 'buy' | 'sell'>('all');
@@ -265,7 +269,7 @@ export function TransactionsPage() {
     notify(`Preço manual de ${a.ticker} salvo (para voltar ao automático, abra o ativo em Meus Ativos).`, 'success');
   };
 
-  // Batch Import Excel/CSV (B3 / Área do Investidor / CEI compatible)
+  // Batch Import Excel/CSV (B3 / Área do Investidor / CEI + Binance CSV/Excel auto-detected)
   const handleFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -273,6 +277,93 @@ export function TransactionsPage() {
 
     const processRows = async (rows: any[]) => {
       try {
+        // Auto-detect official Binance CSV/Excel exports (Spot Trades, All Statements, Convert, Fiat/Pix)
+        if (isBinanceSpreadsheet(rows)) {
+          const parsed = parseBinanceSpreadsheet(rows, effectiveExchangeRate, {
+            includeStablecoins: true,
+            liveQuotes: quotes,
+          });
+          if (parsed.trades.length === 0) {
+            notify('Arquivo Binance reconhecido, mas nenhuma compra/venda válida encontrada.', 'error');
+            return;
+          }
+
+          let binanceBroker = brokers.find((b) => b.name.toLowerCase().includes('binance'));
+          if (!binanceBroker) {
+            binanceBroker = await upsertBroker({ name: 'Binance' });
+          }
+
+          const existingByTicker = new Map(assets.map((a) => [a.ticker.toUpperCase(), a]));
+          const existingExtIds = new Set(transactions.map((t) => t.externalId).filter(Boolean) as string[]);
+          const existingFps = new Map<string, number>();
+          for (const t of transactions) {
+            const fp = `${t.date}|${t.asset_id}|${t.type}|${Number(t.quantity).toFixed(6)}|${Number(t.price).toFixed(4)}`;
+            existingFps.set(fp, (existingFps.get(fp) || 0) + 1);
+          }
+
+          const newAssets: Asset[] = [];
+          const toAddBinance: Array<Omit<typeof transactions[0], 'id'>> = [];
+          let skippedDuplicates = 0;
+
+          for (const tr of parsed.trades) {
+            const ticker = tr.coin.toUpperCase();
+            if (tr.externalId && existingExtIds.has(tr.externalId)) {
+              skippedDuplicates += 1;
+              continue;
+            }
+            let asset = existingByTicker.get(ticker);
+            if (!asset) {
+              const isStable = ['USDT', 'USDC', 'FDUSD', 'BUSD', 'DAI', 'TUSD', 'USDE', 'RLUSD'].includes(ticker);
+              asset = {
+                id: uid('ast'),
+                ticker,
+                name: isStable ? `${ticker} (Stablecoin USD)` : `${ticker} (Cripto)`,
+                type: isStable ? 'Stablecoin' : 'Criptomoeda',
+                category: 'Cripto',
+                sector: isStable ? 'Stablecoin / Caixa USD' : 'Criptoativos',
+                isEmergencyReserve: false,
+                currency: 'USD',
+                currentPrice: quotes[ticker]?.price || tr.priceUSD,
+              };
+              existingByTicker.set(ticker, asset);
+              newAssets.push(asset);
+            }
+            const fp = `${tr.date}|${asset.id}|${tr.type}|${Number(tr.quantity).toFixed(6)}|${Number(tr.priceUSD).toFixed(4)}`;
+            const existingCount = existingFps.get(fp) || 0;
+            if (existingCount > 0) {
+              existingFps.set(fp, existingCount - 1);
+              skippedDuplicates += 1;
+              continue;
+            }
+            toAddBinance.push({
+              asset_id: asset.id,
+              broker_id: binanceBroker.id,
+              type: tr.type,
+              date: tr.date,
+              quantity: tr.quantity,
+              price: tr.priceUSD,
+              costs: tr.costsUSD,
+              externalId: tr.externalId,
+            });
+          }
+
+          if (newAssets.length > 0) await bulkUpsertAssets(newAssets);
+          if (toAddBinance.length > 0) {
+            await bulkAddTransactions(toAddBinance);
+            await updateSettings({ lastTransactionsImport: new Date().toISOString() });
+            refreshQuotes(Array.from(new Set(parsed.trades.map((t) => t.coin.toUpperCase()))));
+            notify(
+              `Planilha Binance importada: ${toAddBinance.length} operação(ões)!${
+                skippedDuplicates > 0 ? ` (${skippedDuplicates} duplicada(s) evitada(s))` : ''
+              }`,
+              'success'
+            );
+          } else if (skippedDuplicates > 0) {
+            notify(`Todas as ${skippedDuplicates} operações desta planilha Binance já estavam importadas.`, 'info');
+          }
+          return;
+        }
+
         const toAdd: Array<Omit<typeof transactions[0], 'id'>> = [];
         const newAssetsToPersist: Asset[] = [];
         const existingByTicker = new Map(assets.map((a) => [a.ticker.toUpperCase(), a]));
@@ -531,13 +622,22 @@ export function TransactionsPage() {
             Ignorar Futuros (WIN/WDO)
           </label>
 
+          <button
+            type="button"
+            onClick={() => setShowBinanceModal(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-bold text-slate-950 shadow-2xs hover:bg-amber-300"
+          >
+            <Coins className="h-3.5 w-3.5" />
+            Sincronizar Binance
+          </button>
+
           <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
             {importing ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600" />
             ) : (
               <Upload className="h-3.5 w-3.5 text-teal-600" />
             )}
-            {importing ? 'Importando...' : 'Importar Excel / CSV (B3)'}
+            {importing ? 'Importando...' : 'Importar Excel / CSV (B3 / Binance)'}
             <input type="file" accept=".xlsx,.xls,.csv" onChange={handleFileImport} disabled={importing} className="hidden" />
           </label>
 
@@ -818,6 +918,8 @@ export function TransactionsPage() {
           </table>
         </div>
       </div>
+
+      <BinanceSyncModal open={showBinanceModal} onClose={() => setShowBinanceModal(false)} />
     </div>
   );
 }

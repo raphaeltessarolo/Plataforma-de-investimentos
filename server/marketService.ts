@@ -1,4 +1,5 @@
 import yahooFinance from 'yahoo-finance2';
+import { fetchBinancePublicCoinQuote } from './binanceService.js';
 
 export interface NormalizedTicker {
   original: string;
@@ -18,7 +19,17 @@ const TICKER_ALIASES: Record<string, string> = {
   TRPL4: 'ISAE4',
 };
 
-const CRYPTO_SYMBOLS = new Set(['BTC', 'ETH', 'SOL', 'ADA', 'XRP', 'BNB', 'DOGE', 'AVAX', 'LINK', 'USDT', 'USDC']);
+const CRYPTO_SYMBOLS = new Set([
+  'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'ADA', 'DOGE', 'AVAX', 'LINK', 'TRX',
+  'DOT', 'TON', 'SHIB', 'SUI', 'LTC', 'BCH', 'UNI', 'AAVE', 'NEAR', 'APT',
+  'ICP', 'POL', 'MATIC', 'ARB', 'OP', 'ATOM', 'XLM', 'HBAR', 'VET', 'ALGO',
+  'FIL', 'RENDER', 'RNDR', 'FET', 'INJ', 'TAO', 'SEI', 'TIA', 'ONDO', 'KAS',
+  'JUP', 'PEPE', 'BONK', 'WIF', 'FLOKI', 'ENA', 'PENDLE', 'WLD', 'GRT', 'MKR',
+  'LDO', 'STX', 'IMX', 'RUNE', 'THETA', 'FTM', 'S', 'SAND', 'MANA', 'AXS',
+  'GALA', 'CHZ', 'CRV', 'COMP', 'SNX', 'SUSHI', 'CAKE', 'QNT', 'EGLD', 'EOS',
+  'FLOW', 'NEO', 'XTZ', 'KAVA', 'ZEC', 'XMR', 'ETC', 'PAXG', 'WBTC', 'BETH', 'WBETH',
+  'USDT', 'USDC', 'FDUSD', 'BUSD', 'DAI', 'TUSD', 'USDP', 'USDE', 'RLUSD', 'PYUSD',
+]);
 
 export function normalizeTickerForYahoo(rawTicker: string): NormalizedTicker {
   const original = rawTicker.trim().toUpperCase();
@@ -184,6 +195,15 @@ export async function fetchSingleQuote(rawTicker: string, force = false) {
     const cached = quoteMemoryCache.get(cacheKey);
     if (cached && Date.now() - cached.ts < QUOTE_CACHE_TTL) {
       return cached.data;
+    }
+  }
+
+  // 0. Crypto live quote via Binance public market data (free, real-time, globally accessible)
+  if (norm.isCrypto) {
+    const bnQuote = await fetchBinancePublicCoinQuote(norm.canonical);
+    if (bnQuote) {
+      quoteMemoryCache.set(cacheKey, { data: bnQuote, ts: Date.now() });
+      return bnQuote;
     }
   }
 
