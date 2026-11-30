@@ -6,6 +6,7 @@ import {
   getDoc,
   getDocs,
   setDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { useAuth } from './AuthContext';
@@ -218,11 +219,12 @@ interface PortfolioContextValue {
   effectiveExchangeRate: number;
   // CRUD
   upsertAsset: (asset: Omit<Asset, 'id'> & { id?: string }) => Promise<Asset>;
+  bulkUpsertAssets: (items: Asset[]) => Promise<void>;
   deleteAsset: (assetId: string) => Promise<void>;
   upsertTransaction: (tx: Omit<Transaction, 'id'> & { id?: string }) => Promise<Transaction>;
   bulkAddTransactions: (txs: Array<Omit<Transaction, 'id'>>) => Promise<void>;
   deleteTransaction: (txId: string) => Promise<void>;
-  resetTransactions: () => Promise<void>;
+  resetTransactions: (clearAssetsToo?: boolean) => Promise<void>;
   upsertBroker: (broker: Omit<Broker, 'id'> & { id?: string }) => Promise<Broker>;
   deleteBroker: (brokerId: string) => Promise<void>;
   upsertDividend: (div: Omit<Dividend, 'id'> & { id?: string }) => Promise<Dividend>;
@@ -627,7 +629,7 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
 
   const activePositions = useMemo(() => positions.filter((p) => p.quantity > 0.000001), [positions]);
 
-  // Firestore helper
+  // Firestore helpers (including chunked writeBatch for fast 800+ row B3 imports & resets)
   const fsSet = async (colName: string, id: string, data: any) => {
     if (useFirestore && db && user) {
       await setDoc(doc(db, 'users', user.uid, colName, id), data, { merge: true });
@@ -636,6 +638,26 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
   const fsDel = async (colName: string, id: string) => {
     if (useFirestore && db && user) {
       await deleteDoc(doc(db, 'users', user.uid, colName, id));
+    }
+  };
+  const fsBatchSet = async (colName: string, items: Array<{ id: string; [k: string]: any }>) => {
+    if (!useFirestore || !db || !user || items.length === 0) return;
+    for (let i = 0; i < items.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const item of items.slice(i, i + 400)) {
+        batch.set(doc(db, 'users', user.uid, colName, item.id), item, { merge: true });
+      }
+      await batch.commit();
+    }
+  };
+  const fsBatchDel = async (colName: string, ids: string[]) => {
+    if (!useFirestore || !db || !user || ids.length === 0) return;
+    for (let i = 0; i < ids.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const id of ids.slice(i, i + 400)) {
+        batch.delete(doc(db, 'users', user.uid, colName, id));
+      }
+      await batch.commit();
     }
   };
 
@@ -661,6 +683,16 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
     return asset;
   };
 
+  const bulkUpsertAssets = async (items: Asset[]) => {
+    if (items.length === 0) return;
+    setAssets((prev) => {
+      const map = new Map(prev.map((a) => [a.id, a]));
+      for (const item of items) map.set(item.id, item);
+      return Array.from(map.values());
+    });
+    await fsBatchSet('assets', items);
+  };
+
   const deleteAsset = async (assetId: string) => {
     setAssets((prev) => prev.filter((a) => a.id !== assetId));
     await fsDel('assets', assetId);
@@ -683,11 +715,10 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
   };
 
   const bulkAddTransactions = async (txs: Array<Omit<Transaction, 'id'>>) => {
+    if (txs.length === 0) return;
     const withIds = txs.map((t) => ({ ...t, id: uid('tx') }));
     setTransactions((prev) => [...prev, ...withIds]);
-    if (useFirestore) {
-      await Promise.all(withIds.map((t) => fsSet('transactions', t.id, t)));
-    }
+    await fsBatchSet('transactions', withIds);
   };
 
   const deleteTransaction = async (txId: string) => {
@@ -695,11 +726,14 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
     await fsDel('transactions', txId);
   };
 
-  const resetTransactions = async () => {
-    const oldIds = transactions.map((t) => t.id);
+  const resetTransactions = async (clearAssetsToo = false) => {
+    const oldTxIds = transactions.map((t) => t.id);
+    const oldAssetIds = clearAssetsToo ? assets.map((a) => a.id) : [];
     setTransactions([]);
-    if (useFirestore) {
-      await Promise.all(oldIds.map((id) => fsDel('transactions', id)));
+    if (clearAssetsToo) setAssets([]);
+    await fsBatchDel('transactions', oldTxIds);
+    if (clearAssetsToo && oldAssetIds.length > 0) {
+      await fsBatchDel('assets', oldAssetIds);
     }
   };
 
@@ -934,6 +968,7 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
         summary,
         effectiveExchangeRate,
         upsertAsset,
+        bulkUpsertAssets,
         deleteAsset,
         upsertTransaction,
         bulkAddTransactions,

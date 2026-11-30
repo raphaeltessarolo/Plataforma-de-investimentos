@@ -63,7 +63,12 @@ export function computeConsolidatedPositions(params: {
   const positions: ConsolidatedPosition[] = [];
 
   for (const asset of assets) {
-    const assetTxs = (txByAsset.get(asset.id) || []).slice().sort((a, b) => a.date.localeCompare(b.date));
+    const assetTxs = (txByAsset.get(asset.id) || []).slice().sort((a, b) => {
+      const cmp = a.date.localeCompare(b.date);
+      if (cmp !== 0) return cmp;
+      if (a.type === b.type) return 0;
+      return a.type === 'buy' ? -1 : 1;
+    });
     let qty = 0;
     let totalCost = 0;
     let realizedPnlOriginal = 0;
@@ -83,9 +88,11 @@ export function computeConsolidatedPositions(params: {
       } else if (tx.type === 'sell') {
         const avgBefore = qty > 0 ? totalCost / qty : 0;
         const sellQty = Math.min(q, qty);
-        const proceeds = q * p - c;
-        realizedPnlOriginal += proceeds - avgBefore * sellQty;
-        totalCost = Math.max(0, totalCost - avgBefore * sellQty);
+        if (sellQty > 0) {
+          const matchedProceeds = sellQty * p - (q > 0 ? c * (sellQty / q) : 0);
+          realizedPnlOriginal += matchedProceeds - avgBefore * sellQty;
+          totalCost = Math.max(0, totalCost - avgBefore * sellQty);
+        }
         qty = Math.max(0, qty - q);
         brokerDistribution[tx.broker_id] = Math.max(0, (brokerDistribution[tx.broker_id] || 0) - q);
       }
