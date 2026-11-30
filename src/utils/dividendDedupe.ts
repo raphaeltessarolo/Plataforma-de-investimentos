@@ -86,6 +86,17 @@ export function findMatchingDividend(
   });
   if (byPaymentDate) return byPaymentDate;
 
+  // Layer 3b: Legacy Yahoo Ex-Date duplicate match (old auto-capture saved Ex-Date without dataCom)
+  if (candidate.dataCom) {
+    const legacyExDate = pool.find((e) => {
+      if (e.dataCom || e.source === 'manual' || e.source === 'import') return false;
+      if (absDaysDiff(e.date, candidate.dataCom!) > 4) return false;
+      if (!typesCompatible(e.type, candidate.type)) return false;
+      return valuesMatch(e.value, candidate.value, isJcp(e.type, candidate.type));
+    });
+    if (legacyExDate) return legacyExDate;
+  }
+
   // Layer 4: Reconcile an official B3 import against an earlier auto-captured future dividend
   // whose payment date was anticipated (e.g., B3 originally listed 31/12 and company paid 23/11)
   if (candidate.source === 'import') {
@@ -118,7 +129,7 @@ export interface ReconcileResult {
  * - Never duplicates an existing dividend (manual, imported, or auto).
  * - Never overwrites manual or imported dividends.
  * - Updates existing future auto-captured dividends in place if projected value changed
- *   (e.g., user bought more shares before Data Com).
+ *   (e.g., user bought more shares before Data Com), and upgrades legacy Ex-Date rows to real Payment Date.
  */
 export function reconcileAutoDividends(
   existing: Dividend[],
@@ -180,9 +191,16 @@ export function reconcileAutoDividends(
     if (match) {
       consumedExistingIds.add(match.id);
 
-      // If matched record is a future auto-captured dividend, allow in-place update when date/value/metadata changed
+      const isLegacyExDateUpgrade =
+        !match.dataCom &&
+        Boolean(cand.dataCom) &&
+        match.source !== 'manual' &&
+        match.source !== 'import' &&
+        absDaysDiff(match.date, cand.dataCom!) <= 4;
+
+      // Allow in-place update for future auto dividends or legacy Ex-Date rows
       const isEditableFutureAuto = match.source === 'auto' && (match.date > today || cand.date > today);
-      if (isEditableFutureAuto) {
+      if (isEditableFutureAuto || isLegacyExDateUpgrade) {
         const changed =
           match.date !== cand.date ||
           Math.abs(match.value - cand.value) >= 0.01 ||
@@ -266,4 +284,55 @@ export function reconcileImportedDividends(
   }
 
   return { toInsert, toUpdate, skippedDuplicates };
+}
+
+/**
+ * Detects duplicate dividend records already present in storage, including:
+ * - Same asset + payment date (±3 days) + compatible type + matching value
+ * - Legacy Yahoo Ex-Date rows (without dataCom) duplicating a real Payment Date row (with dataCom)
+ * Returns the IDs of the redundant copies to delete while preserving the highest-quality record.
+ */
+export function findDuplicateDividendIds(dividends: Dividend[]): string[] {
+  const score = (d: Dividend) => {
+    let s = 0;
+    if (d.source === 'import') s += 40;
+    if (d.source === 'manual') s += 30;
+    if (d.dataCom) s += 20;
+    if (d.eventKey) s += 10;
+    if (d.perShare) s += 5;
+    return s;
+  };
+
+  // Sort best-quality records first so we keep them and mark weaker copies as redundant
+  const sorted = dividends.slice().sort((a, b) => score(b) - score(a) || b.date.localeCompare(a.date));
+  const kept: Dividend[] = [];
+  const duplicateIds: string[] = [];
+
+  for (const item of sorted) {
+    const isJcp = (t1: DividendType, t2: DividendType) => t1 === 'JCP' || t2 === 'JCP';
+    const dupOf = kept.find((k) => {
+      if (k.asset_id !== item.asset_id) return false;
+      if (!typesCompatible(k.type, item.type)) return false;
+      if (!valuesMatch(k.value, item.value, isJcp(k.type, item.type))) return false;
+
+      // Exact eventKey match
+      if (k.eventKey && item.eventKey && k.eventKey === item.eventKey) return true;
+
+      // Same payment date (±3 days)
+      if (absDaysDiff(k.date, item.date) <= 3) return true;
+
+      // Legacy Ex-Date copy (item has no dataCom and its date falls right on k.dataCom ±4 days)
+      if (!item.dataCom && k.dataCom && absDaysDiff(item.date, k.dataCom) <= 4) return true;
+
+      return false;
+    });
+
+    if (dupOf) {
+      duplicateIds.push(item.id);
+    } else {
+      kept.push(item);
+    }
+  }
+
+  return duplicateIds;
 }

@@ -17,6 +17,7 @@ import { useUI } from '../contexts/UIContext';
 import { daysBetween, formatDateBR, todayISO } from '../utils/formatters';
 import {
   DividendCandidate,
+  findDuplicateDividendIds,
   reconcileAutoDividends,
   reconcileImportedDividends,
 } from '../utils/dividendDedupe';
@@ -31,6 +32,7 @@ export function DividendsPage() {
     upsertDividend,
     bulkUpsertDividends,
     deleteDividend,
+    bulkDeleteDividends,
     updateSettings,
   } = usePortfolio();
   const { maskCurrency, hideValues, notify } = useUI();
@@ -40,10 +42,24 @@ export function DividendsPage() {
   const [type, setType] = useState<DividendType>('Dividendo');
   const [value, setValue] = useState('');
   const [capturing, setCapturing] = useState(false);
+  const [cleaningDups, setCleaningDups] = useState(false);
   const [filterMode, setFilterMode] = useState<'all' | 'received' | 'future'>('all');
 
   const assetMap = useMemo(() => new Map(assets.map((a) => [a.id, a])), [assets]);
   const today = todayISO();
+  const duplicateIds = useMemo(() => findDuplicateDividendIds(dividends), [dividends]);
+
+  const handleCleanDuplicates = async () => {
+    if (duplicateIds.length === 0) return;
+    setCleaningDups(true);
+    try {
+      const count = duplicateIds.length;
+      await bulkDeleteDividends(duplicateIds);
+      notify(`${count} lançamento(s) duplicado(s) removido(s) com sucesso.`, 'success');
+    } finally {
+      setCleaningDups(false);
+    }
+  };
 
   const upcoming = useMemo(
     () => dividends.filter((d) => d.date > today).sort((a, b) => a.date.localeCompare(b.date)),
@@ -348,6 +364,18 @@ export function DividendsPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {duplicateIds.length > 0 && (
+            <button
+              type="button"
+              onClick={handleCleanDuplicates}
+              disabled={cleaningDups}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-60"
+            >
+              {cleaningDups ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+              Limpar {duplicateIds.length} duplicado(s)
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleAutoCapture}

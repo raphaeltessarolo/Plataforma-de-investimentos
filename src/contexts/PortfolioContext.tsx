@@ -244,6 +244,7 @@ interface PortfolioContextValue {
   bulkAddDividends: (divs: Array<Omit<Dividend, 'id'>>) => Promise<void>;
   bulkUpsertDividends: (divs: Array<Omit<Dividend, 'id'> & { id?: string }>) => Promise<void>;
   deleteDividend: (divId: string) => Promise<void>;
+  bulkDeleteDividends: (divIds: string[]) => Promise<void>;
   upsertEmergencyExpense: (exp: Omit<EmergencyExpense, 'id'> & { id?: string }) => Promise<void>;
   bulkAddEmergencyExpenses: (exps: Array<Omit<EmergencyExpense, 'id'>>) => Promise<void>;
   deleteEmergencyExpense: (id: string) => Promise<void>;
@@ -821,6 +822,13 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
     await fsDel('dividends', divId);
   };
 
+  const bulkDeleteDividends = async (divIds: string[]) => {
+    if (divIds.length === 0) return;
+    const idSet = new Set(divIds);
+    setDividends((prev) => prev.filter((d) => !idSet.has(d.id)));
+    await fsBatchDel('dividends', divIds);
+  };
+
   const upsertEmergencyExpense = async (input: Omit<EmergencyExpense, 'id'> & { id?: string }) => {
     const id = input.id || uid('exp');
     const item: EmergencyExpense = { ...input, id };
@@ -1014,6 +1022,7 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
         bulkAddDividends,
         bulkUpsertDividends,
         deleteDividend,
+        bulkDeleteDividends,
         upsertEmergencyExpense,
         bulkAddEmergencyExpenses,
         deleteEmergencyExpense,

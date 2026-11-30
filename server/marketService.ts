@@ -1021,20 +1021,45 @@ export async function fetchAutoDividends(
     let rawEvents: RawDividendEvent[] = [];
 
     if (norm.isBrazilian) {
-      // 1. Primary: Investidor10 (exact 8-decimal precision + latest announced future payments + accurate share classes)
-      rawEvents = await fetchInvestidor10Dividends(norm.canonical, isFii, cutoffISO);
+      if (isFii) {
+        // 1. Primary for FIIs: Investidor10 (exact 8-decimal precision + latest announced future payments)
+        rawEvents = await fetchInvestidor10Dividends(norm.canonical, true, cutoffISO);
+        // 2. Fallback for FIIs: Fundamentus
+        if (rawEvents.length === 0) {
+          rawEvents = await fetchFundamentusDividends(norm.canonical, true, cutoffISO);
+        }
+      } else {
+        // Run Investidor10 AND B3 Official in parallel so brand-new B3 announcements appear immediately
+        const [inv10, b3Official] = await Promise.all([
+          fetchInvestidor10Dividends(norm.canonical, false, cutoffISO),
+          fetchB3OfficialDividends(norm.canonical, cutoffISO),
+        ]);
+        rawEvents = [...inv10];
 
-      // 2. Fallback: Fundamentus (lightweight table with both past & future B3 announcements)
-      if (rawEvents.length === 0) {
-        rawEvents = await fetchFundamentusDividends(norm.canonical, isFii, cutoffISO);
+        // Merge any genuinely new event from B3 Official not yet indexed by Investidor10
+        // (Skips stale statutory deadlines like 31/12 when Investidor10 already has the anticipated payment for the same Data Com + rate)
+        for (const b3Ev of b3Official) {
+          const coveredByInv10 = inv10.some((iEv) => {
+            if (iEv.type !== b3Ev.type) return false;
+            const rateClose =
+              Math.abs(iEv.grossPerShare - b3Ev.grossPerShare) <= Math.max(0.002, b3Ev.grossPerShare * 0.03);
+            if (!rateClose) return false;
+            if (iEv.paymentDate === b3Ev.paymentDate) return true;
+            if (iEv.dataCom && b3Ev.dataCom && iEv.dataCom === b3Ev.dataCom) return true;
+            return false;
+          });
+          if (!coveredByInv10) {
+            rawEvents.push(b3Ev);
+          }
+        }
+
+        // Fallback: Fundamentus
+        if (rawEvents.length === 0) {
+          rawEvents = await fetchFundamentusDividends(norm.canonical, false, cutoffISO);
+        }
       }
 
-      // 3. Fallback for Ações: B3 official API
-      if (rawEvents.length === 0 && !isFii) {
-        rawEvents = await fetchB3OfficialDividends(norm.canonical, cutoffISO);
-      }
-
-      // 4. Last-resort fallback for B3: Yahoo v8
+      // Last-resort fallback for B3: Yahoo v8
       if (rawEvents.length === 0) {
         rawEvents = await fetchYahooDividends(norm, isFii, cutoffISO);
       }
