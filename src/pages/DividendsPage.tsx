@@ -124,26 +124,50 @@ export function DividendsPage() {
     const byTicker = new Map(assets.map((a) => [a.ticker.toUpperCase(), a]));
 
     const processRows = async (rows: any[]) => {
+      const existingKeys = new Set(
+        dividends.map((d) => `${d.asset_id}|${d.date}|${d.type}|${d.value.toFixed(2)}`)
+      );
       const toAdd: Array<Omit<typeof dividends[0], 'id'>> = [];
       for (const row of rows) {
-        const t = String(row.Ticker || row.Ativo || row.ticker || '').trim().toUpperCase();
-        const a = byTicker.get(t);
+        const rawMov = String(row['Movimentação'] || row.Movimentacao || row.Tipo || row.type || '').trim();
+        const movLower = rawMov.toLowerCase();
+        // If this is a B3 Movimentação file, keep only proventos rows
+        if (row['Movimentação'] || row.Movimentacao) {
+          const isProvento =
+            movLower.includes('dividendo') ||
+            movLower.includes('juros sobre capital') ||
+            movLower.includes('jcp') ||
+            movLower.includes('rendimento');
+          if (!isProvento) continue;
+        }
+
+        const rawProd = String(row.Produto || row.Ticker || row.Ativo || row.ticker || '').trim();
+        const tickerPart = rawProd.split(/\s+-\s+/)[0].trim().toUpperCase().replace(/F$/, '');
+        const a = byTicker.get(tickerPart);
         if (!a) continue;
-        const val = Number(String(row.Valor || row.value || row['Valor Líquido'] || 0).replace(',', '.'));
-        const dt = String(row.Data || row.date || row.Pagamento || todayISO()).slice(0, 10);
-        const rawType = String(row.Tipo || row.type || 'Dividendo');
-        const dType: DividendType = rawType.toUpperCase().includes('JCP')
-          ? 'JCP'
-          : rawType.toLowerCase().includes('rend')
-          ? 'Rendimento'
-          : 'Dividendo';
-        if (val > 0) {
-          toAdd.push({
-            asset_id: a.id,
-            date: dt.includes('/') ? dt.split('/').reverse().join('-') : dt,
-            type: dType,
-            value: val,
-          });
+
+        const rawVal = row['Valor da Operação'] ?? row['Valor Líquido'] ?? row.Valor ?? row.value ?? 0;
+        const valStr = String(rawVal).trim().replace(/[R$\s]/g, '');
+        const val = Number(
+          valStr.includes(',') && valStr.includes('.')
+            ? valStr.replace(/\./g, '').replace(',', '.')
+            : valStr.replace(',', '.')
+        );
+        const dtRaw = String(row.Data || row.date || row.Pagamento || todayISO()).trim().slice(0, 10);
+        const dt = dtRaw.includes('/') ? dtRaw.split('/').reverse().join('-') : dtRaw;
+
+        const dType: DividendType =
+          movLower.includes('jcp') || movLower.includes('juros sobre capital')
+            ? 'JCP'
+            : movLower.includes('rend')
+            ? 'Rendimento'
+            : 'Dividendo';
+
+        if (Number.isFinite(val) && val > 0) {
+          const key = `${a.id}|${dt}|${dType}|${val.toFixed(2)}`;
+          if (existingKeys.has(key)) continue;
+          existingKeys.add(key);
+          toAdd.push({ asset_id: a.id, date: dt, type: dType, value: val });
         }
       }
       if (toAdd.length > 0) {
@@ -151,7 +175,7 @@ export function DividendsPage() {
         await updateSettings({ lastDividendsImport: new Date().toISOString() });
         notify(`${toAdd.length} proventos importados!`, 'success');
       } else {
-        notify('Nenhum provento válido encontrado (colunas: Ticker, Data, Tipo, Valor).', 'error');
+        notify('Nenhum provento novo encontrado (suporta planilhas B3 Movimentação ou Ticker/Data/Tipo/Valor).', 'error');
       }
     };
 

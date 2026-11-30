@@ -93,6 +93,113 @@ function inferB3Category(ticker: string): AssetCategory {
   return 'Ações';
 }
 
+function normalizeKey(str: string): string {
+  return str
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+function pickCol(row: Record<string, any>, aliases: string[]): any {
+  for (const key of aliases) {
+    if (row[key] !== undefined && row[key] !== null && String(row[key]).trim() !== '') {
+      return row[key];
+    }
+  }
+  const normalizedMap = new Map<string, any>();
+  for (const [k, v] of Object.entries(row)) {
+    normalizedMap.set(normalizeKey(k), v);
+  }
+  for (const alias of aliases) {
+    const val = normalizedMap.get(normalizeKey(alias));
+    if (val !== undefined && val !== null && String(val).trim() !== '') {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+function parseTesouroOrProduct(rawProduct: string, tesouroTitles: Array<{ code: string; name: string; indexer: any; annualRate: number; unitPrice: number; maturityDate: string }>) {
+  const trimmed = rawProduct.trim();
+  const upper = trimmed.toUpperCase();
+
+  // 1. Tesouro Direto (e.g. "Tesouro Selic 2031", "Tesouro IPCA+ 2050", "Tesouro Prefixado 2029")
+  if (upper.startsWith('TESOURO')) {
+    const yearMatch = trimmed.match(/(20\d{2})/);
+    const year = yearMatch ? yearMatch[1] : '';
+    const isSelic = upper.includes('SELIC');
+    const isIpca = upper.includes('IPCA') || upper.includes('RENDA') || upper.includes('EDUCA');
+    const indexer = isSelic ? 'SELIC' : isIpca ? 'IPCA' : 'PRE';
+    const shortType = isSelic ? 'SELIC' : isIpca ? (upper.includes('RENDA') ? 'RENDA' : 'IPCA') : 'PRE';
+    const ticker = year ? `TESOURO-${shortType}-${year}` : upper.replace(/[^A-Z0-9]+/g, '-').replace(/^-|-$/g, '');
+
+    const liveMatch = tesouroTitles.find(
+      (t) =>
+        normalizeKey(t.name) === normalizeKey(trimmed) ||
+        t.code === ticker ||
+        (year && normalizeKey(t.name).includes(shortType.toLowerCase()) && t.name.includes(year))
+    );
+
+    const maturityDate =
+      liveMatch?.maturityDate ||
+      (year ? (isSelic ? `${year}-03-01` : isIpca ? `${year}-05-15` : `${year}-01-01`) : undefined);
+
+    return {
+      ticker,
+      name: trimmed,
+      category: (isSelic ? 'Reserva de Emergência' : 'Renda Fixa') as AssetCategory,
+      type: 'Tesouro Direto',
+      sector: isSelic ? 'Liquidez / Reserva' : 'Títulos Públicos (Tesouro)',
+      isEmergencyReserve: isSelic,
+      isFixedIncome: true,
+      indexer: (liveMatch?.indexer || indexer) as 'SELIC' | 'IPCA' | 'PRE' | 'CDI',
+      indexerRate: liveMatch?.annualRate ?? (isSelic ? 0.15 : isIpca ? 6.8 : 13.9),
+      maturityDate,
+      institution: 'Tesouro Nacional',
+      tesouroTitle: trimmed,
+      taxExempt: false,
+      liveUnitPrice: liveMatch?.unitPrice,
+    };
+  }
+
+  // 2. Renda Fixa Privada (CDB, LCI, LCA, CRI, CRA, Debênture)
+  if (/^(CDB|LCI|LCA|CRI|CRA|DEB|LC\s|RDB)/i.test(trimmed)) {
+    const isExempt = /^(LCI|LCA|CRI|CRA)/i.test(trimmed);
+    const ticker = upper.replace(/[^A-Z0-9]+/g, '-').slice(0, 24).replace(/^-|-$/g, '');
+    return {
+      ticker,
+      name: trimmed,
+      category: 'Renda Fixa' as AssetCategory,
+      type: trimmed.split(/\s+/)[0].toUpperCase(),
+      sector: 'Crédito Privado / Bancário',
+      isEmergencyReserve: false,
+      isFixedIncome: true,
+      indexer: (upper.includes('IPCA') ? 'IPCA' : upper.includes('PRE') ? 'PRE' : 'CDI') as 'CDI' | 'IPCA' | 'PRE',
+      indexerRate: upper.includes('IPCA') ? 6.5 : upper.includes('PRE') ? 13.0 : 100,
+      taxExempt: isExempt,
+      institution: 'Emissor Bancário',
+    };
+  }
+
+  // 3. Standard B3 Movimentação format: "WEGE3 - WEG S.A." or plain ticker "WEGE3F"
+  const dashSplit = trimmed.split(/\s+-\s+/);
+  const rawCode = dashSplit[0].trim().toUpperCase();
+  const cleanTicker = /^[A-Z]{4}\d{1,2}F$/.test(rawCode) ? rawCode.slice(0, -1) : rawCode;
+  const companyName = dashSplit.length > 1 ? dashSplit.slice(1).join(' - ').trim() : cleanTicker;
+  const cat = inferB3Category(cleanTicker);
+
+  return {
+    ticker: cleanTicker,
+    name: companyName,
+    category: cat,
+    type: cat,
+    sector: inferAssetSector(cleanTicker, cat),
+    isEmergencyReserve: false,
+    isFixedIncome: false,
+  };
+}
+
 export function TransactionsPage() {
   const {
     assets,
@@ -107,7 +214,7 @@ export function TransactionsPage() {
     resetTransactions,
     updateSettings,
   } = usePortfolio();
-  const { quotes, refreshQuotes } = useQuotes();
+  const { quotes, tesouroTitles, refreshQuotes } = useQuotes();
   const { maskCurrency, notify } = useUI();
 
   const [assetId, setAssetId] = useState(assets[0]?.id || '');
@@ -178,41 +285,81 @@ export function TransactionsPage() {
 
         let skippedFutures = 0;
         let adjustedFutures = 0;
+        let skippedNonTrades = 0;
         let skippedDuplicates = 0;
         let createdBrokersCount = 0;
 
         for (const row of rows) {
-          const rawCode = String(
-            row['Código de Negociação'] || row.Ticker || row.ticker || row.Ativo || row.Codigo || ''
-          )
-            .trim()
-            .toUpperCase();
-          if (!rawCode) continue;
+          const rawProductVal = pickCol(row, [
+            'Código de Negociação',
+            'Codigo de Negociacao',
+            'Produto',
+            'Ticker',
+            'Ativo',
+            'Codigo',
+            'Código',
+          ]);
+          if (!rawProductVal) continue;
+          const rawProductStr = String(rawProductVal).trim();
+          if (!rawProductStr || rawProductStr === '-') continue;
 
-          const mercado = String(row.Mercado || row.mercado || '').trim();
-          // Strip fractional suffix F only on standard B3 equities (e.g. WEGE3F -> WEGE3)
-          const cleanTicker = /^[A-Z]{4}\d{1,2}F$/.test(rawCode) ? rawCode.slice(0, -1) : rawCode;
-          const isFuture = isFutureContract(cleanTicker, mercado);
+          // Check movement type (supports both B3 Negociação & B3 Movimentação)
+          const rawMov = String(
+            pickCol(row, ['Tipo de Movimentação', 'Tipo de Movimentacao', 'Movimentação', 'Movimentacao', 'Tipo', 'type']) || ''
+          ).trim();
+          const movNorm = normalizeKey(rawMov);
+          const rawEntradaSaida = normalizeKey(
+            String(pickCol(row, ['Entrada/Saída', 'Entrada/Saida', 'Direção', 'Direcao']) || '')
+          );
+
+          // Skip dividend/income/event lines when importing into Transactions
+          if (
+            movNorm.includes('dividendo') ||
+            movNorm.includes('juros sobre capital') ||
+            movNorm.includes('jcp') ||
+            movNorm.includes('rendimento') ||
+            movNorm.includes('reembolso') ||
+            movNorm.includes('bonificacao') ||
+            movNorm.includes('fracao') ||
+            movNorm.includes('direito de subscricao')
+          ) {
+            skippedNonTrades += 1;
+            continue;
+          }
+
+          const mercado = String(pickCol(row, ['Mercado', 'mercado']) || '').trim();
+          const parsedProduct = parseTesouroOrProduct(rawProductStr, tesouroTitles);
+          const cleanTicker = parsedProduct.ticker;
+          const isFuture = !parsedProduct.isFixedIncome && isFutureContract(cleanTicker, mercado);
 
           if (isFuture && skipFuturesOnImport) {
             skippedFutures += 1;
             continue;
           }
 
-          const rawType = String(row['Tipo de Movimentação'] || row.Tipo || row.type || 'buy').toLowerCase();
-          const txType: 'buy' | 'sell' = rawType.includes('vend') || rawType === 'sell' ? 'sell' : 'buy';
-          const txDate = parseB3Date(row['Data do Negócio'] || row.Data || row.date);
-          const qty = parseB3Number(row.Quantidade ?? row.quantity ?? row.Qtd);
-          const rawUnitPrice = parseB3Number(row['Preço'] ?? row.Preco ?? row.price);
-          const rawTotalValue = parseB3Number(row.Valor ?? row.valor ?? row.Total ?? row.total);
-          const cst = parseB3Number(row.Custos ?? row.costs ?? row.Taxas ?? 0);
+          const isSell =
+            movNorm.includes('vend') ||
+            movNorm === 'sell' ||
+            movNorm.includes('resgate') ||
+            movNorm.includes('retirada') ||
+            (!movNorm && rawEntradaSaida.includes('debit'));
+          const txType: 'buy' | 'sell' = isSell ? 'sell' : 'buy';
+
+          const txDate = parseB3Date(
+            pickCol(row, ['Data do Negócio', 'Data do Negocio', 'Data', 'date'])
+          );
+          const qty = parseB3Number(pickCol(row, ['Quantidade', 'quantity', 'Qtd']));
+          const rawUnitPrice = parseB3Number(
+            pickCol(row, ['Preço unitário', 'Preco unitario', 'Preço Unitário', 'Preço', 'Preco', 'price'])
+          );
+          const rawTotalValue = parseB3Number(
+            pickCol(row, ['Valor da Operação', 'Valor da Operacao', 'Valor', 'valor', 'Total', 'total'])
+          );
+          const cst = parseB3Number(pickCol(row, ['Custos', 'costs', 'Taxas']) ?? 0);
 
           if (qty <= 0) continue;
 
-          // CRITICAL FIX FOR B3 FUTURES (WIN/WDO) & REAL PAID UNIT PRICE:
-          // On B3 spreadsheets, Mini-Índice (WIN) "Preço" is in Ibovespa POINTS (e.g. 167,960 pts),
-          // while "Valor" is the real BRL financial amount (qty * pts * R$ 0.20 = R$ 33,592).
-          // Always derive real BRL unit price from Valor/Quantidade when it differs from raw points or for futures!
+          // Compute exact unit price in BRL (handles Futures points->BRL and Valor/Quantidade fallback)
           let unitPrice = rawUnitPrice;
           if (isFuture) {
             if (rawTotalValue > 0) {
@@ -224,7 +371,6 @@ export function TransactionsPage() {
           } else if (rawUnitPrice <= 0 && rawTotalValue > 0) {
             unitPrice = Number((rawTotalValue / qty).toFixed(4));
           } else if (rawTotalValue > 0 && rawUnitPrice > 0) {
-            // Protect against any other unit-scale discrepancy (e.g. price per 1000 shares)
             const ratio = rawTotalValue / (qty * rawUnitPrice);
             if (ratio < 0.85 || ratio > 1.15) {
               unitPrice = Number((rawTotalValue / qty).toFixed(4));
@@ -234,7 +380,7 @@ export function TransactionsPage() {
           if (unitPrice <= 0) continue;
 
           // Resolve / auto-create broker from B3 "Instituição" column
-          const rawInst = String(row['Instituição'] || row.Instituicao || row.Corretora || row.broker || '');
+          const rawInst = String(pickCol(row, ['Instituição', 'Instituicao', 'Corretora', 'broker']) || '');
           const normBrokerName = normalizeBrokerName(rawInst);
           let resolvedBrokerId = brokers[0]?.id || '';
           if (normBrokerName) {
@@ -247,20 +393,30 @@ export function TransactionsPage() {
             resolvedBrokerId = foundBroker.id;
           }
 
-          // Resolve or stage new asset
+          // Resolve or stage new asset (with full Tesouro Direto / Fixed Income metadata!)
           let asset = existingByTicker.get(cleanTicker);
           if (!asset) {
-            const cat = inferB3Category(cleanTicker);
             asset = {
               id: uid('ast'),
               ticker: cleanTicker,
-              name: cleanTicker,
-              type: isFuture ? 'Contrato Futuro' : cat,
-              category: cat,
-              sector: inferAssetSector(cleanTicker, cat),
-              isEmergencyReserve: false,
+              name: parsedProduct.name,
+              type: isFuture ? 'Contrato Futuro' : parsedProduct.type,
+              category: parsedProduct.category,
+              sector: parsedProduct.sector,
+              isEmergencyReserve: parsedProduct.isEmergencyReserve,
               currency: 'BRL',
-              currentPrice: unitPrice,
+              currentPrice: parsedProduct.liveUnitPrice || unitPrice,
+              ...(parsedProduct.isFixedIncome
+                ? {
+                    indexer: parsedProduct.indexer,
+                    indexerRate: parsedProduct.indexerRate,
+                    issueDate: txDate,
+                    maturityDate: parsedProduct.maturityDate,
+                    taxExempt: parsedProduct.taxExempt,
+                    institution: parsedProduct.institution,
+                    tesouroTitle: parsedProduct.tesouroTitle,
+                  }
+                : {}),
             };
             existingByTicker.set(cleanTicker, asset);
             newAssetsToPersist.push(asset);
@@ -298,6 +454,7 @@ export function TransactionsPage() {
           const extras: string[] = [];
           if (skippedFutures > 0) extras.push(`${skippedFutures} futuro(s) WIN/WDO ignorado(s)`);
           if (adjustedFutures > 0) extras.push(`${adjustedFutures} futuro(s) convertido(s) p/ R$`);
+          if (skippedNonTrades > 0) extras.push(`${skippedNonTrades} provento(s) ignorado(s) — importe na aba Dividendos`);
           if (createdBrokersCount > 0) extras.push(`${createdBrokersCount} corretora(s) vinculada(s)`);
           if (skippedDuplicates > 0) extras.push(`${skippedDuplicates} duplicada(s) evitada(s)`);
 
@@ -307,8 +464,10 @@ export function TransactionsPage() {
           );
         } else if (skippedDuplicates > 0) {
           notify(`Todas as ${skippedDuplicates} transações deste arquivo já estavam importadas.`, 'info');
+        } else if (skippedNonTrades > 0) {
+          notify(`Este arquivo contém apenas ${skippedNonTrades} evento(s) de proventos. Importe-o na aba Dividendos!`, 'info');
         } else {
-          notify('Nenhuma linha válida encontrada (colunas esperadas: Código de Negociação/Ticker, Data, Tipo, Quantidade, Preço/Valor).', 'error');
+          notify('Nenhuma linha válida encontrada (suporta planilhas B3 de Negociação e Movimentação/Tesouro Direto).', 'error');
         }
       } finally {
         setImporting(false);
