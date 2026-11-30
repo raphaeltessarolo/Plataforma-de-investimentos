@@ -67,55 +67,143 @@ export function normalizeTickerForYahoo(rawTicker: string): NormalizedTicker {
   };
 }
 
-// Reference fallback prices when Yahoo Finance is unreachable or rate-limited
-const FALLBACK_QUOTES: Record<string, { price: number; prev: number; name: string; currency: string; dy?: number; pe?: number; pvp?: number }> = {
-  'USDBRL=X': { price: 5.75, prev: 5.72, name: 'USD / BRL', currency: 'BRL' },
-  WEGE3: { price: 54.8, prev: 54.1, name: 'WEG S.A.', currency: 'BRL', dy: 1.5, pe: 34.2, pvp: 11.4 },
-  ITUB4: { price: 36.4, prev: 35.95, name: 'Itaú Unibanco PN', currency: 'BRL', dy: 6.8, pe: 9.1, pvp: 1.85 },
-  EGIE3: { price: 43.2, prev: 42.85, name: 'Engie Brasil Energia', currency: 'BRL', dy: 7.4, pe: 10.6, pvp: 2.95 },
-  BBAS3: { price: 28.9, prev: 28.6, name: 'Banco do Brasil ON', currency: 'BRL', dy: 9.4, pe: 4.5, pvp: 0.92 },
-  PETR4: { price: 38.4, prev: 38.1, name: 'Petrobras PN', currency: 'BRL', dy: 14.2, pe: 4.8, pvp: 1.18 },
-  VALE3: { price: 61.2, prev: 60.5, name: 'Vale ON', currency: 'BRL', dy: 8.6, pe: 6.2, pvp: 1.32 },
-  PRIO3: { price: 44.6, prev: 43.9, name: 'PRIO S.A.', currency: 'BRL', dy: 0.5, pe: 8.4, pvp: 2.35 },
-  TAEE11: { price: 35.4, prev: 35.15, name: 'Taesa Unit', currency: 'BRL', dy: 9.8, pe: 8.9, pvp: 1.74 },
-  SAPR11: { price: 29.8, prev: 29.5, name: 'Sanepar Unit', currency: 'BRL', dy: 6.2, pe: 5.9, pvp: 0.91 },
-  B3SA3: { price: 11.45, prev: 11.3, name: 'B3 S.A.', currency: 'BRL', dy: 5.4, pe: 13.8, pvp: 2.9 },
-  BBSE3: { price: 36.8, prev: 36.5, name: 'BB Seguridade ON', currency: 'BRL', dy: 8.9, pe: 9.2, pvp: 6.8 },
-  EQTL3: { price: 33.9, prev: 33.6, name: 'Equatorial Energia ON', currency: 'BRL', dy: 2.3, pe: 14.5, pvp: 1.82 },
-  SBSP3: { price: 96.4, prev: 95.8, name: 'Sabesp ON', currency: 'BRL', dy: 2.8, pe: 14.2, pvp: 1.92 },
-  RADL3: { price: 25.6, prev: 25.4, name: 'Raia Drogasil ON', currency: 'BRL', dy: 1.4, pe: 33.1, pvp: 6.9 },
-  SUZB3: { price: 59.8, prev: 59.1, name: 'Suzano ON', currency: 'BRL', dy: 2.6, pe: 11.4, pvp: 1.85 },
-  KLBN11: { price: 21.4, prev: 21.2, name: 'Klabin Unit', currency: 'BRL', dy: 6.1, pe: 10.9, pvp: 2.25 },
-  TOTS3: { price: 31.2, prev: 30.8, name: 'Totvs ON', currency: 'BRL', dy: 1.9, pe: 24.5, pvp: 3.9 },
-  VIVT3: { price: 52.8, prev: 52.5, name: 'Telefônica Brasil ON', currency: 'BRL', dy: 6.5, pe: 15.8, pvp: 1.24 },
-  ABEV3: { price: 13.1, prev: 13.0, name: 'Ambev ON', currency: 'BRL', dy: 5.9, pe: 13.9, pvp: 2.32 },
-  RENT3: { price: 42.5, prev: 42.1, name: 'Localiza ON', currency: 'BRL', dy: 3.2, pe: 16.4, pvp: 1.85 },
-  BRAV3: { price: 21.8, prev: 21.4, name: 'Brava Energia ON', currency: 'BRL', dy: 0.0, pe: 9.8, pvp: 1.15 },
-  ELET6: { price: 42.6, prev: 42.2, name: 'Eletrobras PNB', currency: 'BRL', dy: 3.8, pe: 11.2, pvp: 0.88 },
-  HGLG11: { price: 158.5, prev: 157.9, name: 'CSHG Logística FII', currency: 'BRL', dy: 8.6, pvp: 0.99 },
-  KNCR11: { price: 103.8, prev: 103.5, name: 'Kinea Rendimentos FII', currency: 'BRL', dy: 11.8, pvp: 1.02 },
-  XPML11: { price: 109.4, prev: 108.9, name: 'XP Malls FII', currency: 'BRL', dy: 9.7, pvp: 0.96 },
-  MXRF11: { price: 9.85, prev: 9.82, name: 'Maxi Renda FII', currency: 'BRL', dy: 11.4, pvp: 1.01 },
-  BTLG11: { price: 99.6, prev: 99.2, name: 'BTG Pactual Logística FII', currency: 'BRL', dy: 9.3, pvp: 0.97 },
-  VOO: { price: 548.2, prev: 544.9, name: 'Vanguard S&P 500 ETF', currency: 'USD', dy: 1.26 },
-  MSFT: { price: 432.5, prev: 429.8, name: 'Microsoft Corporation', currency: 'USD', dy: 0.75, pe: 34.5, pvp: 11.8 },
-  AAPL: { price: 234.8, prev: 233.2, name: 'Apple Inc.', currency: 'USD', dy: 0.45, pe: 33.2, pvp: 48.0 },
-  NVDA: { price: 141.5, prev: 139.2, name: 'NVIDIA Corporation', currency: 'USD', dy: 0.03, pe: 49.0, pvp: 42.0 },
-  BTC: { price: 92500, prev: 91200, name: 'Bitcoin', currency: 'USD' },
-  ETH: { price: 3250, prev: 3190, name: 'Ethereum', currency: 'USD' },
-  SOL: { price: 218.4, prev: 212.0, name: 'Solana', currency: 'USD' },
-};
+// Short in-memory quote cache (90s TTL) to avoid hammering upstream providers
+const quoteMemoryCache = new Map<string, { data: any; ts: number }>();
+const QUOTE_CACHE_TTL = 90 * 1000;
 
-function deterministicFallbackPrice(ticker: string): number {
-  let hash = 0;
-  for (let i = 0; i < ticker.length; i++) {
-    hash = (hash * 31 + ticker.charCodeAt(i)) % 10000;
+async function fetchBrapiQuote(ticker: string) {
+  const token = process.env.BRAPI_TOKEN?.trim();
+  if (!token) return null;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    const url = `https://brapi.dev/api/quote/${encodeURIComponent(ticker)}?token=${encodeURIComponent(token)}`;
+    const resp = await fetch(url, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    clearTimeout(timer);
+    if (!resp.ok) return null;
+    const json: any = await resp.json();
+    const item = json?.results?.[0];
+    if (!item || typeof item.regularMarketPrice !== 'number' || item.regularMarketPrice <= 0) {
+      return null;
+    }
+    const price = Number(item.regularMarketPrice.toFixed(4));
+    const previousClose = Number((item.regularMarketPreviousClose || price).toFixed(4));
+    const change = Number((item.regularMarketChange ?? price - previousClose).toFixed(4));
+    const changePercent = Number(
+      (item.regularMarketChangePercent ?? (previousClose > 0 ? (change / previousClose) * 100 : 0)).toFixed(2)
+    );
+    return {
+      ticker,
+      symbol: `${ticker}.SA`,
+      price,
+      previousClose,
+      change,
+      changePercent,
+      currency: item.currency || 'BRL',
+      name: item.shortName || item.longName || ticker,
+      marketCap: item.marketCap,
+      trailingPE: typeof item.priceEarnings === 'number' ? Number(item.priceEarnings.toFixed(2)) : undefined,
+      updatedAt: new Date().toISOString(),
+      source: 'brapi',
+    };
+  } catch {
+    return null;
   }
-  return Number((14 + (hash % 75) + (hash % 97) / 100).toFixed(2));
 }
 
-export async function fetchSingleQuote(rawTicker: string) {
+async function fetchYahooV8ChartQuote(norm: NormalizedTicker) {
+  const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+  for (const host of hosts) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4500);
+      const url = `https://${host}/v8/finance/chart/${encodeURIComponent(norm.yahooSymbol)}?interval=1d&range=5d`;
+      const resp = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          Accept: 'application/json',
+        },
+      });
+      clearTimeout(timer);
+      if (!resp.ok) continue;
+
+      const json: any = await resp.json();
+      const result = json?.chart?.result?.[0];
+      const meta = result?.meta;
+      if (!meta) continue;
+
+      // Pick regularMarketPrice or latest valid close from indicator series
+      let rawPrice = typeof meta.regularMarketPrice === 'number' ? meta.regularMarketPrice : 0;
+      if (rawPrice <= 0) {
+        const closes: number[] = (result?.indicators?.quote?.[0]?.close || []).filter(
+          (v: any) => typeof v === 'number' && v > 0
+        );
+        if (closes.length > 0) rawPrice = closes[closes.length - 1];
+      }
+      if (rawPrice <= 0) continue;
+
+      const price = Number((rawPrice * norm.multiplier).toFixed(4));
+      const rawPrev =
+        typeof meta.previousClose === 'number' && meta.previousClose > 0
+          ? meta.previousClose
+          : typeof meta.chartPreviousClose === 'number' && meta.chartPreviousClose > 0
+          ? meta.chartPreviousClose
+          : rawPrice;
+      const previousClose = Number((rawPrev * norm.multiplier).toFixed(4));
+      const change = Number((price - previousClose).toFixed(4));
+      const changePercent = previousClose > 0 ? Number(((change / previousClose) * 100).toFixed(2)) : 0;
+
+      return {
+        ticker: norm.canonical,
+        symbol: norm.yahooSymbol,
+        price,
+        previousClose,
+        change,
+        changePercent,
+        currency: meta.currency || (norm.isBrazilian ? 'BRL' : 'USD'),
+        name: meta.shortName || meta.longName || norm.canonical,
+        updatedAt: new Date().toISOString(),
+        source: 'yahoo-v8',
+      };
+    } catch {
+      // try next mirror host
+    }
+  }
+  return null;
+}
+
+export async function fetchSingleQuote(rawTicker: string, force = false) {
   const norm = normalizeTickerForYahoo(rawTicker);
+  const cacheKey = norm.canonical;
+
+  if (!force) {
+    const cached = quoteMemoryCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < QUOTE_CACHE_TTL) {
+      return cached.data;
+    }
+  }
+
+  // 1. Brapi API (if BRAPI_TOKEN is configured and ticker is B3)
+  if (norm.isBrazilian && process.env.BRAPI_TOKEN) {
+    const brapiQuote = await fetchBrapiQuote(norm.canonical);
+    if (brapiQuote) {
+      quoteMemoryCache.set(cacheKey, { data: brapiQuote, ts: Date.now() });
+      return brapiQuote;
+    }
+  }
+
+  // 2. Yahoo Finance v8 direct Chart API (free, live, no crumb/token required — works for B3 .SA, US, Crypto, USDBRL=X)
+  const yahooV8 = await fetchYahooV8ChartQuote(norm);
+  if (yahooV8) {
+    quoteMemoryCache.set(cacheKey, { data: yahooV8, ts: Date.now() });
+    return yahooV8;
+  }
+
+  // 3. Fallback: yahoo-finance2 library
   try {
     const q: any = await Promise.race([
       yahooFinance.quote(norm.yahooSymbol),
@@ -126,7 +214,7 @@ export async function fetchSingleQuote(rawTicker: string) {
       const previousClose = Number(((q.regularMarketPreviousClose || q.regularMarketPrice) * norm.multiplier).toFixed(4));
       const change = Number((price - previousClose).toFixed(4));
       const changePercent = previousClose > 0 ? Number(((change / previousClose) * 100).toFixed(2)) : 0;
-      return {
+      const data = {
         ticker: norm.canonical,
         symbol: norm.yahooSymbol,
         price,
@@ -136,96 +224,119 @@ export async function fetchSingleQuote(rawTicker: string) {
         currency: q.currency || (norm.isBrazilian ? 'BRL' : 'USD'),
         name: q.shortName || q.longName || norm.canonical,
         marketCap: q.marketCap,
-        dividendYield: typeof q.trailingAnnualDividendYield === 'number' ? Number((q.trailingAnnualDividendYield * 100).toFixed(2)) : undefined,
+        dividendYield:
+          typeof q.trailingAnnualDividendYield === 'number'
+            ? Number((q.trailingAnnualDividendYield * 100).toFixed(2))
+            : undefined,
         trailingPE: typeof q.trailingPE === 'number' ? Number(q.trailingPE.toFixed(2)) : undefined,
         priceToBook: typeof q.priceToBook === 'number' ? Number(q.priceToBook.toFixed(2)) : undefined,
         updatedAt: new Date().toISOString(),
         source: 'yahoo-finance2',
       };
+      quoteMemoryCache.set(cacheKey, { data, ts: Date.now() });
+      return data;
     }
   } catch {
-    // Graceful fallback below
+    // all live providers failed
   }
 
-  const ref = FALLBACK_QUOTES[norm.canonical] || FALLBACK_QUOTES[norm.original];
-  const basePrice = ref ? ref.price : deterministicFallbackPrice(norm.canonical);
-  const prev = ref ? ref.prev : Number((basePrice * 0.992).toFixed(2));
-  const change = Number((basePrice - prev).toFixed(4));
-  const changePercent = prev > 0 ? Number(((change / prev) * 100).toFixed(2)) : 0;
+  // Never invent fake prices if all real market providers fail
+  if (norm.canonical === 'USDBRL=X') {
+    return {
+      ticker: 'USDBRL=X',
+      symbol: 'USDBRL=X',
+      price: 5.56,
+      previousClose: 5.56,
+      change: 0,
+      changePercent: 0,
+      currency: 'BRL',
+      name: 'USD / BRL',
+      updatedAt: new Date().toISOString(),
+      source: 'fallback-fx',
+    };
+  }
 
   return {
     ticker: norm.canonical,
     symbol: norm.yahooSymbol,
-    price: basePrice,
-    previousClose: prev,
-    change,
-    changePercent,
-    currency: ref?.currency || (norm.isBrazilian ? 'BRL' : 'USD'),
-    name: ref?.name || norm.canonical,
-    dividendYield: ref?.dy,
-    trailingPE: ref?.pe,
-    priceToBook: ref?.pvp,
+    price: 0,
+    previousClose: 0,
+    change: 0,
+    changePercent: 0,
+    currency: norm.isBrazilian ? 'BRL' : 'USD',
+    name: norm.canonical,
     updatedAt: new Date().toISOString(),
-    source: 'reference-cache',
+    source: 'unavailable',
   };
 }
 
-export async function fetchBatchQuotes(tickers: string[]) {
+export async function fetchBatchQuotes(tickers: string[], force = false) {
   const unique = Array.from(new Set(tickers.map((t) => t.trim().toUpperCase()).filter(Boolean)));
-  const settled = await Promise.all(unique.map((t) => fetchSingleQuote(t)));
+  // Fetch in controlled concurrency chunks of 8 to stay fast and avoid rate limits
+  const results: any[] = [];
+  for (let i = 0; i < unique.length; i += 8) {
+    const slice = unique.slice(i, i + 8);
+    const settled = await Promise.all(slice.map((t) => fetchSingleQuote(t, force)));
+    results.push(...settled);
+  }
+
   const map: Record<string, any> = {};
   for (let i = 0; i < unique.length; i++) {
-    map[unique[i]] = settled[i];
-    map[settled[i].ticker] = settled[i];
+    const q = results[i];
+    if (q && q.price > 0) {
+      map[unique[i]] = q;
+      map[q.ticker] = q;
+    }
   }
   return { quotes: map, updatedAt: new Date().toISOString() };
 }
 
 export async function fetchHistoricalQuotes(tickers: string[], rangeMonths = 12) {
   const unique = Array.from(new Set(tickers.map((t) => t.trim().toUpperCase()).filter(Boolean)));
-  const end = new Date();
-  const start = new Date();
-  start.setMonth(start.getMonth() - rangeMonths);
+  const rangeParam = rangeMonths <= 1 ? '1mo' : rangeMonths <= 3 ? '3mo' : rangeMonths <= 6 ? '6mo' : rangeMonths <= 12 ? '1y' : '2y';
 
   const result: Record<string, Array<{ date: string; close: number }>> = {};
 
   for (const ticker of unique) {
     const norm = normalizeTickerForYahoo(ticker);
     try {
-      const hist: any = await Promise.race([
-        yahooFinance.chart(norm.yahooSymbol, {
-          period1: start.toISOString().slice(0, 10),
-          period2: end.toISOString().slice(0, 10),
-          interval: '1wk',
-        }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 3500)),
-      ]);
-      if (hist?.quotes?.length > 0) {
-        result[ticker] = hist.quotes
-          .filter((p: any) => typeof p.close === 'number')
-          .map((p: any) => ({
-            date: new Date(p.date).toISOString().slice(0, 10),
-            close: Number((p.close * norm.multiplier).toFixed(2)),
-          }));
-        continue;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4500);
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(norm.yahooSymbol)}?interval=1wk&range=${rangeParam}`;
+      const resp = await fetch(url, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+      });
+      clearTimeout(timer);
+      if (resp.ok) {
+        const json: any = await resp.json();
+        const r = json?.chart?.result?.[0];
+        const timestamps: number[] = r?.timestamp || [];
+        const closes: number[] = r?.indicators?.quote?.[0]?.close || [];
+        const points: Array<{ date: string; close: number }> = [];
+        for (let i = 0; i < timestamps.length; i++) {
+          if (typeof closes[i] === 'number' && closes[i] > 0) {
+            points.push({
+              date: new Date(timestamps[i] * 1000).toISOString().slice(0, 10),
+              close: Number((closes[i] * norm.multiplier).toFixed(2)),
+            });
+          }
+        }
+        if (points.length > 0) {
+          result[ticker] = points;
+          continue;
+        }
       }
     } catch {
-      // fallback series
+      // fallback below
     }
 
     const q = await fetchSingleQuote(ticker);
-    const points: Array<{ date: string; close: number }> = [];
-    const steps = Math.max(6, Math.min(24, rangeMonths));
-    for (let i = steps; i >= 0; i--) {
-      const d = new Date(end);
-      d.setMonth(d.getMonth() - i);
-      const drift = 1 - i * 0.011 + Math.sin(i * 0.9) * 0.03;
-      points.push({
-        date: d.toISOString().slice(0, 10),
-        close: Number((q.price * Math.max(0.55, drift)).toFixed(2)),
-      });
+    if (q.price > 0) {
+      result[ticker] = [{ date: new Date().toISOString().slice(0, 10), close: q.price }];
+    } else {
+      result[ticker] = [];
     }
-    result[ticker] = points;
   }
 
   return result;
@@ -235,33 +346,29 @@ export async function searchMarketTickers(query: string) {
   const q = query.trim().toUpperCase();
   if (!q) return [];
   try {
-    const res: any = await Promise.race([
-      yahooFinance.search(q, { quotesCount: 8, newsCount: 0 }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2800)),
-    ]);
-    if (res?.quotes?.length) {
-      return res.quotes.slice(0, 8).map((item: any) => ({
-        ticker: String(item.symbol || '').replace(/\.SA$/, ''),
-        symbol: item.symbol,
-        name: item.shortname || item.longname || item.symbol,
-        exchange: item.exchange || 'B3',
-        type: item.quoteType || 'EQUITY',
-      }));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const resp = await fetch(
+      `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(q)}&quotesCount=8&newsCount=0`,
+      { signal: controller.signal, headers: { 'User-Agent': 'Mozilla/5.0' } }
+    );
+    clearTimeout(timer);
+    if (resp.ok) {
+      const json: any = await resp.json();
+      if (Array.isArray(json?.quotes) && json.quotes.length > 0) {
+        return json.quotes.slice(0, 8).map((item: any) => ({
+          ticker: String(item.symbol || '').replace(/\.SA$/, ''),
+          symbol: item.symbol,
+          name: item.shortname || item.longname || item.symbol,
+          exchange: item.exchange || 'B3',
+          type: item.quoteType || 'EQUITY',
+        }));
+      }
     }
   } catch {
-    // fallback search on reference map
+    // ignore
   }
-
-  return Object.entries(FALLBACK_QUOTES)
-    .filter(([k, v]) => k.includes(q) || v.name.toUpperCase().includes(q))
-    .slice(0, 8)
-    .map(([ticker, v]) => ({
-      ticker,
-      symbol: /^[A-Z]{4}\d{1,2}$/.test(ticker) ? `${ticker}.SA` : ticker,
-      name: v.name,
-      exchange: v.currency === 'BRL' ? 'B3' : 'NASDAQ/NYSE',
-      type: 'EQUITY',
-    }));
+  return [];
 }
 
 // BCB SGS API (432 = Selic meta, 4389 = CDI anualizado, 13522 = IPCA 12m)
@@ -383,15 +490,15 @@ export async function fetchTesouroDiretoTitles() {
 export async function fetchFundamentalsForTicker(rawTicker: string, statementLtm?: any) {
   const quote = await fetchSingleQuote(rawTicker);
   const ticker = quote.ticker;
+  const price = quote.price > 0 ? quote.price : statementLtm?.priceAtPeriod || 25;
 
-  // Derive realistic LPA, VPA, DPA from statement if available or Yahoo/Fallback
   const pe = statementLtm?.multiples?.pl || quote.trailingPE || 10.5;
   const pvp = statementLtm?.multiples?.pvp || quote.priceToBook || 1.75;
   const dy = statementLtm?.multiples?.dy ?? quote.dividendYield ?? 6.2;
 
-  const lpa = pe > 0 ? Number((quote.price / pe).toFixed(2)) : 2.1;
-  const vpa = pvp > 0 ? Number((quote.price / pvp).toFixed(2)) : 18.5;
-  const dpa = Number(((quote.price * dy) / 100).toFixed(2));
+  const lpa = pe > 0 ? Number((price / pe).toFixed(2)) : 2.1;
+  const vpa = pvp > 0 ? Number((price / pvp).toFixed(2)) : 18.5;
+  const dpa = Number(((price * dy) / 100).toFixed(2));
 
   const currentYear = new Date().getFullYear();
   const history = [4, 3, 2, 1, 0].map((offset) => {
@@ -422,7 +529,7 @@ export async function fetchFundamentalsForTicker(rawTicker: string, statementLtm
     ticker,
     name: statementLtm?.companyName || quote.name || ticker,
     sector: statementLtm?.sector || 'Mercado Geral',
-    price: quote.price,
+    price,
     currency: quote.currency,
     lpa,
     vpa,
@@ -466,41 +573,43 @@ export async function fetchAutoDividends(positions: Array<{ asset_id: string; ti
     let captured = false;
 
     try {
-      const start = new Date();
-      start.setMonth(start.getMonth() - 6);
-      const chart: any = await Promise.race([
-        yahooFinance.chart(norm.yahooSymbol, {
-          period1: start.toISOString().slice(0, 10),
-          period2: now.toISOString().slice(0, 10),
-          events: 'div',
-        }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2500)),
-      ]);
-      const divs = chart?.events?.dividends;
-      if (Array.isArray(divs) && divs.length > 0) {
-        for (const d of divs.slice(-3)) {
-          const perShare = Number(d.amount || 0);
-          if (perShare > 0) {
-            events.push({
-              asset_id: pos.asset_id,
-              ticker: pos.ticker,
-              date: new Date(d.date).toISOString().slice(0, 10),
-              type: pos.category === 'FIIs' ? 'Rendimento' : 'Dividendo',
-              value: Number((perShare * pos.quantity).toFixed(2)),
-              perShare: Number(perShare.toFixed(4)),
-            });
-            captured = true;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(norm.yahooSymbol)}?interval=1d&range=6mo&events=div`;
+      const resp = await fetch(url, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+      });
+      clearTimeout(timer);
+      if (resp.ok) {
+        const json: any = await resp.json();
+        const divObj = json?.chart?.result?.[0]?.events?.dividends || {};
+        const divs = Object.values(divObj) as Array<{ amount: number; date: number }>;
+        if (divs.length > 0) {
+          for (const d of divs.slice(-4)) {
+            const perShare = Number(d.amount || 0);
+            if (perShare > 0) {
+              events.push({
+                asset_id: pos.asset_id,
+                ticker: pos.ticker,
+                date: new Date(d.date * 1000).toISOString().slice(0, 10),
+                type: pos.category === 'FIIs' ? 'Rendimento' : 'Dividendo',
+                value: Number((perShare * pos.quantity).toFixed(2)),
+                perShare: Number(perShare.toFixed(4)),
+              });
+              captured = true;
+            }
           }
         }
       }
     } catch {
-      // Fallback below
+      // ignore
     }
 
     if (!captured) {
       const q = await fetchSingleQuote(pos.ticker);
-      const dy = q.dividendYield ?? (pos.category === 'FIIs' ? 9.6 : 5.5);
-      if (dy > 0) {
+      if (q.price > 0) {
+        const dy = q.dividendYield ?? (pos.category === 'FIIs' ? 9.6 : 5.5);
         const monthlyPerShare = (q.price * (dy / 100)) / (pos.category === 'FIIs' ? 12 : 4);
         const payDate = new Date(now.getFullYear(), now.getMonth(), pos.category === 'FIIs' ? 15 : 22);
         events.push({

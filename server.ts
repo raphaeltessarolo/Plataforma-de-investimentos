@@ -143,7 +143,8 @@ async function startServer() {
             .split(',')
             .map((s) => s.trim())
             .filter(Boolean);
-      const data = await fetchBatchQuotes(tickers);
+      const force = Boolean(req.method === 'POST' ? req.body?.force : req.query.force === 'true');
+      const data = await fetchBatchQuotes(tickers, force);
       res.json(data);
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Erro ao obter cotações em lote' });

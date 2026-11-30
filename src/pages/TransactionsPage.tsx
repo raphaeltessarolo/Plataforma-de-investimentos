@@ -107,7 +107,7 @@ export function TransactionsPage() {
     resetTransactions,
     updateSettings,
   } = usePortfolio();
-  const { refreshQuotes } = useQuotes();
+  const { quotes, refreshQuotes } = useQuotes();
   const { maskCurrency, notify } = useUI();
 
   const [assetId, setAssetId] = useState(assets[0]?.id || '');
@@ -578,6 +578,9 @@ export function TransactionsPage() {
                 const a = assetMap.get(tx.asset_id);
                 const b = brokerMap.get(tx.broker_id);
                 const total = tx.quantity * tx.price + (tx.type === 'buy' ? tx.costs : -tx.costs);
+                const liveQuote = a ? quotes[a.ticker.toUpperCase()] : undefined;
+                const livePrice = liveQuote && liveQuote.price > 0 ? liveQuote.price : a?.currentPrice ?? 0;
+                const isLive = Boolean(liveQuote && liveQuote.price > 0);
                 return (
                   <tr key={tx.id} className="hover:bg-slate-50">
                     <td className="px-4 py-2.5 font-mono-num text-slate-600">{formatDateBR(tx.date)}</td>
@@ -601,16 +604,23 @@ export function TransactionsPage() {
                     </td>
                     <td className="px-3 py-2.5 text-right">
                       {a && (
-                        <input
-                          type="number"
-                          step="0.01"
-                          defaultValue={a.currentPrice}
-                          onBlur={(e) => {
-                            const val = Number(e.target.value);
-                            if (val > 0 && val !== a.currentPrice) handleInlinePriceUpdate(a.id, val);
-                          }}
-                          className="w-24 rounded border border-slate-200 px-2 py-1 text-right font-mono-num text-xs focus:border-teal-500 focus:outline-none"
-                        />
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <span
+                            title={isLive ? `Cotação ao vivo (${liveQuote?.source || 'mercado'})` : 'Preço manual / referência'}
+                            className={`h-2 w-2 rounded-full ${isLive ? 'bg-emerald-500' : 'bg-slate-300'}`}
+                          />
+                          <input
+                            key={`${a.id}-${livePrice}`}
+                            type="number"
+                            step="0.01"
+                            defaultValue={Number(livePrice.toFixed(2))}
+                            onBlur={(e) => {
+                              const val = Number(e.target.value);
+                              if (val > 0 && Math.abs(val - livePrice) > 0.001) handleInlinePriceUpdate(a.id, val);
+                            }}
+                            className="w-24 rounded border border-slate-200 px-2 py-1 text-right font-mono-num text-xs focus:border-teal-500 focus:outline-none"
+                          />
+                        </div>
                       )}
                     </td>
                     <td className="px-4 py-2.5 text-right">
