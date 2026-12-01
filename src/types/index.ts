@@ -93,7 +93,9 @@ export interface RebalanceTargets {
   assetWallets: Record<string, string>; // asset_id -> sub-wallet name
   micro: Record<string, number>; // asset_id -> % target within sub-wallet or category
   ceilingPrices: Record<string, number>; // asset_id -> ceiling price
-  ignoredAssets: string[]; // asset_id[]
+  ignoredAssets: string[]; // asset_id[] (ativos com aporte suspenso)
+  suspendedCategories?: string[]; // AssetCategory[] (classes inteiras com aporte suspenso)
+  suspendedWallets?: string[]; // "Category::WalletName"[] (subcarteiras com aporte suspenso)
   defaultAporte: number;
   onlyBelowCeiling: boolean;
 }

@@ -4,8 +4,6 @@ import remarkGfm from 'remark-gfm';
 import {
   Sparkles,
   Loader2,
-  EyeOff,
-  Eye,
   CheckCircle2,
   AlertCircle,
   AlertTriangle,
@@ -15,6 +13,8 @@ import {
   Trash2,
   FolderPlus,
   Search,
+  PauseCircle,
+  PlayCircle,
 } from 'lucide-react';
 import { Asset, AssetCategory, AssetCurrency, ConsolidatedPosition } from '../types';
 import { usePortfolio } from '../contexts/PortfolioContext';
@@ -110,6 +110,14 @@ export function SmartAportePage() {
   const [aiInsight, setAiInsight] = useState('');
 
   const ignoredSet = useMemo(() => new Set(targets.ignoredAssets || []), [targets.ignoredAssets]);
+  const suspendedCatSet = useMemo(
+    () => new Set(targets.suspendedCategories || []),
+    [targets.suspendedCategories]
+  );
+  const suspendedWalletSet = useMemo(
+    () => new Set(targets.suspendedWallets || []),
+    [targets.suspendedWallets]
+  );
   const activeIdSet = useMemo(() => new Set(activePositions.map((p) => p.asset.id)), [activePositions]);
 
   // Build unified list: active positions (qty > 0) + planned target assets (qty === 0 configured in Smart Aporte)
@@ -193,10 +201,17 @@ export function SmartAportePage() {
         currentPct,
         targetPct,
         gapPercent: currentPct - targetPct,
+        isSuspended: suspendedCatSet.has(cat),
       };
     });
 
-    const eligiblePositions = smartPositions.filter((pos) => !ignoredSet.has(pos.asset.id));
+    const eligiblePositions = smartPositions.filter((pos) => {
+      if (ignoredSet.has(pos.asset.id)) return false;
+      if (suspendedCatSet.has(pos.asset.category)) return false;
+      const wName = targets.assetWallets[pos.asset.id] || 'Geral';
+      if (suspendedWalletSet.has(`${pos.asset.category}::${wName}`)) return false;
+      return true;
+    });
 
     // Group eligible assets by category and bucket (Meso wallet or 'Geral')
     const assetsByCat = new Map<string, typeof eligiblePositions>();
@@ -292,7 +307,7 @@ export function SmartAportePage() {
     const aboveCeilingCount = items.filter((it) => it.isAboveCeiling).length;
 
     return { macroRows, recommendations, aboveCeilingCount, effectivePctByAsset };
-  }, [smartPositions, summary, targets, aporte, onlyBelowCeiling, ignoredSet, effectiveExchangeRate]);
+  }, [smartPositions, summary, targets, aporte, onlyBelowCeiling, ignoredSet, suspendedCatSet, suspendedWalletSet, effectiveExchangeRate]);
 
   useEffect(() => {
     const topRecs = plan.recommendations
@@ -525,11 +540,47 @@ export function SmartAportePage() {
   };
 
   const toggleIgnored = async (assetId: string) => {
-    const next = ignoredSet.has(assetId)
+    const isCurrentlySuspended = ignoredSet.has(assetId);
+    const next = isCurrentlySuspended
       ? (targets.ignoredAssets || []).filter((id) => id !== assetId)
       : [...(targets.ignoredAssets || []), assetId];
     await updateSettings({ targets: { ...targets, ignoredAssets: next } });
-    notify('Lista de ativos ignorados atualizada.', 'info');
+    const ticker = assets.find((a) => a.id === assetId)?.ticker || assetId;
+    notify(
+      isCurrentlySuspended
+        ? `Aportes reativados para ${ticker}.`
+        : `Aportes suspensos para ${ticker}.`,
+      'info'
+    );
+  };
+
+  const toggleSuspendCategory = async (cat: AssetCategory) => {
+    const isCurrentlySuspended = suspendedCatSet.has(cat);
+    const next = isCurrentlySuspended
+      ? (targets.suspendedCategories || []).filter((c) => c !== cat)
+      : [...(targets.suspendedCategories || []), cat];
+    await updateSettings({ targets: { ...targets, suspendedCategories: next } });
+    notify(
+      isCurrentlySuspended
+        ? `Aportes reativados na classe ${cat}.`
+        : `Aportes suspensos em toda a classe ${cat}.`,
+      'info'
+    );
+  };
+
+  const toggleSuspendWallet = async (cat: AssetCategory, walletName: string) => {
+    const key = `${cat}::${walletName}`;
+    const isCurrentlySuspended = suspendedWalletSet.has(key);
+    const next = isCurrentlySuspended
+      ? (targets.suspendedWallets || []).filter((k) => k !== key)
+      : [...(targets.suspendedWallets || []), key];
+    await updateSettings({ targets: { ...targets, suspendedWallets: next } });
+    notify(
+      isCurrentlySuspended
+        ? `Aportes reativados na subcarteira ${cat} › ${walletName}.`
+        : `Aportes suspensos na subcarteira ${cat} › ${walletName}.`,
+      'info'
+    );
   };
 
   const runPreAporteAI = async () => {
@@ -635,6 +686,7 @@ export function SmartAportePage() {
 
     const groups = CATEGORIES.map((cat) => {
       const catItems = smartPositions.filter((p) => p.asset.category === cat);
+      const isCatSuspended = suspendedCatSet.has(cat);
       const configuredWallets = targets.wallets[cat] || [];
       const mesoSum =
         configuredWallets.length > 0
@@ -645,7 +697,7 @@ export function SmartAportePage() {
       const mesoDiff = Number((mesoSum - 100).toFixed(2));
       const isMesoValid = configuredWallets.length === 0 || Math.abs(mesoDiff) < 0.05;
 
-      if (configuredWallets.length > 0 && !isMesoValid) {
+      if (!isCatSuspended && configuredWallets.length > 0 && !isMesoValid) {
         alerts.push({
           level: 'Meso',
           label: `${cat} (Subcarteiras Meso)`,
@@ -668,12 +720,14 @@ export function SmartAportePage() {
         const items = catItems
           .filter((p) => (targets.assetWallets[p.asset.id] || 'Geral') === wName)
           .sort((a, b) => a.asset.ticker.localeCompare(b.asset.ticker));
+        const isWalletDirectlySuspended = suspendedWalletSet.has(`${cat}::${wName}`);
+        const isSectionSuspended = isCatSuspended || isWalletDirectlySuspended;
         const activeItems = items.filter((p) => !ignoredSet.has(p.asset.id));
         const microSum = Number(
-          activeItems.reduce((s, p) => s + Math.max(0, Number(targets.micro[p.asset.id] ?? 25)), 0).toFixed(2)
+          items.reduce((s, p) => s + Math.max(0, Number(targets.micro[p.asset.id] ?? 25)), 0).toFixed(2)
         );
         const microDiff = Number((microSum - 100).toFixed(2));
-        const isMicroValid = activeItems.length === 0 || Math.abs(microDiff) < 0.05;
+        const isMicroValid = items.length === 0 || Math.abs(microDiff) < 0.05;
         const mesoTargetPct =
           wName !== 'Geral' && targets.meso[wName] !== undefined
             ? Number(targets.meso[wName])
@@ -681,7 +735,7 @@ export function SmartAportePage() {
             ? 100
             : undefined;
 
-        if (activeItems.length > 0 && !isMicroValid) {
+        if (!isSectionSuspended && activeItems.length > 0 && !isMicroValid) {
           alerts.push({
             level: 'Micro',
             label: `${cat} › ${wName}`,
@@ -694,10 +748,13 @@ export function SmartAportePage() {
           walletName: wName,
           mesoTargetPct,
           items,
+          allIds: items.map((p) => p.asset.id),
           activeIds: activeItems.map((p) => p.asset.id),
           microSum,
           microDiff,
           isMicroValid,
+          isWalletDirectlySuspended,
+          isSectionSuspended,
         };
       });
 
@@ -708,13 +765,14 @@ export function SmartAportePage() {
         mesoSum,
         mesoDiff,
         isMesoValid,
+        isCatSuspended,
         totalAssets: catItems.length,
         subGroups,
       };
     });
 
     return { groupedCategories: groups, weightAlerts: alerts };
-  }, [smartPositions, targets, ignoredSet, totalMacroSum]);
+  }, [smartPositions, targets, ignoredSet, suspendedCatSet, suspendedWalletSet, totalMacroSum]);
 
   const visibleGroupedCategories = useMemo(
     () =>
@@ -843,19 +901,54 @@ export function SmartAportePage() {
           {/* Macro Gap Overview */}
           <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
             {plan.macroRows.map((row) => (
-              <div key={row.category} className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs">
-                <div className="truncate text-xs font-bold text-slate-800">{row.category}</div>
+              <div
+                key={row.category}
+                className={`rounded-xl border p-3.5 shadow-2xs transition-colors ${
+                  row.isSuspended
+                    ? 'border-amber-300 bg-amber-50/50'
+                    : 'border-slate-200 bg-white'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <div className="truncate text-xs font-bold text-slate-800">{row.category}</div>
+                  <button
+                    type="button"
+                    onClick={() => toggleSuspendCategory(row.category)}
+                    title={
+                      row.isSuspended
+                        ? `Reativar aportes na classe ${row.category}`
+                        : `Suspender aportes na classe ${row.category}`
+                    }
+                    className={`shrink-0 rounded p-0.5 transition-colors ${
+                      row.isSuspended
+                        ? 'text-emerald-600 hover:bg-emerald-100'
+                        : 'text-slate-400 hover:bg-amber-50 hover:text-amber-700'
+                    }`}
+                  >
+                    {row.isSuspended ? (
+                      <PlayCircle className="h-3.5 w-3.5" />
+                    ) : (
+                      <PauseCircle className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
                 <div className="mt-1.5 flex items-baseline justify-between font-mono-num">
                   <span className="text-sm font-bold text-slate-900">{formatPercent(row.currentPct, 1)}</span>
                   <span className="text-[11px] text-slate-500">Meta {row.targetPct}%</span>
                 </div>
-                <div
-                  className={`mt-1 font-mono-num text-[11px] font-semibold ${
-                    row.gapPercent < -1 ? 'text-teal-700' : row.gapPercent > 1 ? 'text-amber-700' : 'text-slate-500'
-                  }`}
-                >
-                  {row.gapPercent < 0 ? `Falta ${Math.abs(row.gapPercent).toFixed(1)} p.p.` : `+${row.gapPercent.toFixed(1)} p.p.`}
-                </div>
+                {row.isSuspended ? (
+                  <div className="mt-1 inline-flex items-center gap-1 rounded-full bg-amber-200/80 px-2 py-0.5 text-[10px] font-bold text-amber-950">
+                    <PauseCircle className="h-2.5 w-2.5" /> Aporte Suspenso
+                  </div>
+                ) : (
+                  <div
+                    className={`mt-1 font-mono-num text-[11px] font-semibold ${
+                      row.gapPercent < -1 ? 'text-teal-700' : row.gapPercent > 1 ? 'text-amber-700' : 'text-slate-500'
+                    }`}
+                  >
+                    {row.gapPercent < 0 ? `Falta ${Math.abs(row.gapPercent).toFixed(1)} p.p.` : `+${row.gapPercent.toFixed(1)} p.p.`}
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -886,7 +979,7 @@ export function SmartAportePage() {
                     <th className="px-3 py-3 text-right">Preço / Teto</th>
                     <th className="px-3 py-3 text-right">Aporte Sugerido</th>
                     <th className="px-3 py-3 text-right">Qtd. Comprar</th>
-                    <th className="px-4 py-3 text-right">Ignorar</th>
+                    <th className="px-4 py-3 text-right">Suspender</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -935,35 +1028,71 @@ export function SmartAportePage() {
                         <button
                           type="button"
                           onClick={() => toggleIgnored(rec.pos.asset.id)}
-                          title="Ignorar ativo nos aportes"
-                          className="rounded p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-800"
+                          title="Suspender aportes neste ativo"
+                          className="rounded p-1.5 text-slate-400 hover:bg-amber-50 hover:text-amber-700"
                         >
-                          <EyeOff className="h-3.5 w-3.5" />
+                          <PauseCircle className="h-4 w-4" />
                         </button>
                       </td>
                     </tr>
                   ))}
+                  {plan.recommendations.length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-xs text-slate-400">
+                        Nenhum ativo elegível para aporte no momento. Verifique se há classes, subcarteiras ou ativos suspensos abaixo.
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>
           </div>
 
-          {/* Ignored Assets Chips */}
-          {ignoredSet.size > 0 && (
-            <div className="rounded-xl border border-slate-200 bg-white p-4">
-              <div className="text-xs font-semibold text-slate-700">Ativos Ignorados no Smart Aporte</div>
-              <div className="mt-2 flex flex-wrap gap-2">
+          {/* Suspended Sections & Assets Chips */}
+          {(suspendedCatSet.size > 0 || suspendedWalletSet.size > 0 || ignoredSet.size > 0) && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/40 p-4 space-y-2.5">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
+                <PauseCircle className="h-4 w-4 text-amber-600" />
+                Aportes Suspensos (Seções e Ativos fora do cálculo de compra)
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {(targets.suspendedCategories || []).map((cat) => (
+                  <button
+                    key={`susp-cat-${cat}`}
+                    type="button"
+                    onClick={() => toggleSuspendCategory(cat as AssetCategory)}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-white px-3 py-1 text-xs font-semibold text-amber-950 hover:border-emerald-400 hover:bg-emerald-50 hover:text-emerald-800"
+                  >
+                    <PlayCircle className="h-3.5 w-3.5 text-emerald-600" />
+                    Reativar Classe: {cat}
+                  </button>
+                ))}
+                {(targets.suspendedWallets || []).map((key) => {
+                  const [cat, walletName] = key.split('::');
+                  if (!cat || !walletName) return null;
+                  return (
+                    <button
+                      key={`susp-wal-${key}`}
+                      type="button"
+                      onClick={() => toggleSuspendWallet(cat as AssetCategory, walletName)}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-white px-3 py-1 text-xs font-semibold text-amber-950 hover:border-emerald-400 hover:bg-emerald-50 hover:text-emerald-800"
+                    >
+                      <PlayCircle className="h-3.5 w-3.5 text-emerald-600" />
+                      Reativar Subcarteira: {cat} › {walletName}
+                    </button>
+                  );
+                })}
                 {smartPositions
                   .filter((p) => ignoredSet.has(p.asset.id))
                   .map((p) => (
                     <button
-                      key={p.asset.id}
+                      key={`susp-asset-${p.asset.id}`}
                       type="button"
                       onClick={() => toggleIgnored(p.asset.id)}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-slate-50 px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-teal-50"
+                      className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-700 hover:border-emerald-400 hover:bg-emerald-50 hover:text-emerald-800"
                     >
-                      <Eye className="h-3 w-3 text-teal-600" />
-                      Reativar {p.asset.ticker}
+                      <PlayCircle className="h-3.5 w-3.5 text-emerald-600" />
+                      Reativar Ativo: {p.asset.ticker}
                     </button>
                   ))}
               </div>
@@ -1278,33 +1407,62 @@ export function SmartAportePage() {
                         </div>
                       </div>
                       <div className="flex flex-wrap gap-2">
-                        {g.configuredWallets.map((wName) => (
-                          <div
-                            key={`${g.category}-${wName}`}
-                            className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
-                          >
-                            <span className="font-semibold text-slate-800">{wName}</span>
-                            <input
-                              key={`meso-${wName}-${targets.meso[wName] ?? 50}`}
-                              type="number"
-                              step="0.01"
-                              min={0}
-                              max={100}
-                              defaultValue={targets.meso[wName] ?? 50}
-                              onBlur={(e) => handleUpdateMesoPct(wName, Number(e.target.value) || 0)}
-                              className="w-16 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-right font-mono-num text-[11px]"
-                            />
-                            <span className="text-[10px] text-slate-500">%</span>
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveSubWallet(g.category, wName)}
-                              title="Remover subcarteira"
-                              className="rounded p-0.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                        {g.configuredWallets.map((wName) => {
+                          const isWalletSusp = suspendedWalletSet.has(`${g.category}::${wName}`) || g.isCatSuspended;
+                          return (
+                            <div
+                              key={`${g.category}-${wName}`}
+                              className={`inline-flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
+                                isWalletSusp
+                                  ? 'border-amber-300 bg-amber-50/70'
+                                  : 'border-slate-200 bg-white'
+                              }`}
                             >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
-                          </div>
-                        ))}
+                              <span className="font-semibold text-slate-800">{wName}</span>
+                              <input
+                                key={`meso-${wName}-${targets.meso[wName] ?? 50}`}
+                                type="number"
+                                step="0.01"
+                                min={0}
+                                max={100}
+                                defaultValue={targets.meso[wName] ?? 50}
+                                onBlur={(e) => handleUpdateMesoPct(wName, Number(e.target.value) || 0)}
+                                className="w-16 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-right font-mono-num text-[11px]"
+                              />
+                              <span className="text-[10px] text-slate-500">%</span>
+                              {!g.isCatSuspended && (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleSuspendWallet(g.category, wName)}
+                                  title={
+                                    suspendedWalletSet.has(`${g.category}::${wName}`)
+                                      ? 'Reativar aportes nesta subcarteira'
+                                      : 'Suspender aportes nesta subcarteira'
+                                  }
+                                  className={`rounded p-0.5 ${
+                                    suspendedWalletSet.has(`${g.category}::${wName}`)
+                                      ? 'text-emerald-600 hover:bg-emerald-50'
+                                      : 'text-slate-400 hover:bg-amber-50 hover:text-amber-700'
+                                  }`}
+                                >
+                                  {suspendedWalletSet.has(`${g.category}::${wName}`) ? (
+                                    <PlayCircle className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <PauseCircle className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveSubWallet(g.category, wName)}
+                                title="Remover subcarteira"
+                                className="rounded p-0.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   ))}
@@ -1348,11 +1506,17 @@ export function SmartAportePage() {
                 {visibleGroupedCategories.map((catGroup) => (
                   <div
                     key={catGroup.category}
-                    className="overflow-hidden rounded-xl border border-slate-200 bg-white"
+                    className={`overflow-hidden rounded-xl border bg-white ${
+                      catGroup.isCatSuspended ? 'border-amber-300 ring-1 ring-amber-200/70' : 'border-slate-200'
+                    }`}
                   >
                     {/* Category (Macro) Header */}
-                    <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-900 px-4 py-2.5 text-white">
-                      <div className="flex items-center gap-2">
+                    <div
+                      className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-white ${
+                        catGroup.isCatSuspended ? 'bg-slate-800' : 'bg-slate-900'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="text-xs font-bold tracking-wide">{catGroup.category}</span>
                         <span className="rounded-full bg-white/15 px-2 py-0.5 font-mono-num text-[10px] font-semibold text-teal-200">
                           Meta Macro: {catGroup.macroPct}%
@@ -1360,38 +1524,66 @@ export function SmartAportePage() {
                         <span className="text-[11px] text-slate-300">
                           · {catGroup.totalAssets} ativo(s)
                         </span>
+                        {catGroup.isCatSuspended && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-bold text-slate-950">
+                            <PauseCircle className="h-3 w-3" /> Aporte Suspenso
+                          </span>
+                        )}
                       </div>
-                      {catGroup.configuredWallets.length > 0 && (
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono-num text-[10px] font-semibold ${
-                            catGroup.isMesoValid
-                              ? 'bg-emerald-500/20 text-emerald-200'
-                              : 'bg-amber-400 text-slate-950'
+                      <div className="flex flex-wrap items-center gap-2">
+                        {catGroup.configuredWallets.length > 0 && !catGroup.isCatSuspended && (
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono-num text-[10px] font-semibold ${
+                              catGroup.isMesoValid
+                                ? 'bg-emerald-500/20 text-emerald-200'
+                                : 'bg-amber-400 text-slate-950'
+                            }`}
+                          >
+                            {catGroup.isMesoValid ? (
+                              <>Meso: 100% ✓</>
+                            ) : (
+                              <>
+                                <AlertTriangle className="h-3 w-3" /> Meso: {catGroup.mesoSum}% (
+                                {catGroup.mesoDiff > 0
+                                  ? `+${catGroup.mesoDiff}%`
+                                  : `falta ${Math.abs(catGroup.mesoDiff)}%`}
+                                )
+                              </>
+                            )}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => toggleSuspendCategory(catGroup.category)}
+                          className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                            catGroup.isCatSuspended
+                              ? 'bg-emerald-500 text-white hover:bg-emerald-400'
+                              : 'bg-white/10 text-slate-200 hover:bg-amber-400/20 hover:text-amber-200'
                           }`}
                         >
-                          {catGroup.isMesoValid ? (
-                            <>Meso: 100% ✓</>
+                          {catGroup.isCatSuspended ? (
+                            <>
+                              <PlayCircle className="h-3.5 w-3.5" /> Reativar Classe
+                            </>
                           ) : (
                             <>
-                              <AlertTriangle className="h-3 w-3" /> Meso: {catGroup.mesoSum}% (
-                              {catGroup.mesoDiff > 0
-                                ? `+${catGroup.mesoDiff}%`
-                                : `falta ${Math.abs(catGroup.mesoDiff)}%`}
-                              )
+                              <PauseCircle className="h-3.5 w-3.5" /> Suspender Classe
                             </>
                           )}
-                        </span>
-                      )}
+                        </button>
+                      </div>
                     </div>
 
                     {/* Sub-wallets (Meso) inside Category */}
                     <div className="divide-y divide-slate-200">
                       {catGroup.subGroups.map((sub) => (
                         <div key={`${catGroup.category}-${sub.walletName}`}>
-                          {/* Sub-wallet Header with Automatic Micro Sum & Alert */}
+                          {/* Sub-wallet Header with Automatic Micro Sum, Alert & Suspension Control */}
                           <div
                             className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs ${
-                              sub.isMicroValid
+                              sub.isSectionSuspended
+                                ? 'bg-amber-50/70 text-amber-950'
+                                : sub.isMicroValid
                                 ? 'bg-slate-50 text-slate-800'
                                 : sub.microDiff > 0
                                 ? 'bg-red-50/80 text-red-950'
@@ -1408,12 +1600,20 @@ export function SmartAportePage() {
                               <span className="text-[11px] text-slate-500">
                                 ({sub.items.length} ativo{sub.items.length > 1 ? 's' : ''})
                               </span>
+                              {sub.isSectionSuspended && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-amber-200/80 px-2 py-0.5 text-[10px] font-bold text-amber-950">
+                                  <PauseCircle className="h-3 w-3" />
+                                  {catGroup.isCatSuspended ? 'Classe Suspensa' : 'Aporte Suspenso'}
+                                </span>
+                              )}
                             </div>
 
                             <div className="flex flex-wrap items-center gap-2">
                               <span
                                 className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono-num text-[11px] font-bold ${
-                                  sub.isMicroValid
+                                  sub.isSectionSuspended
+                                    ? 'bg-slate-200/80 text-slate-600'
+                                    : sub.isMicroValid
                                     ? 'bg-emerald-100 text-emerald-800'
                                     : sub.microDiff > 0
                                     ? 'bg-red-100 text-red-800'
@@ -1435,18 +1635,40 @@ export function SmartAportePage() {
                                 )}
                               </span>
 
-                              {!sub.isMicroValid && sub.activeIds.length > 0 && (
+                              {!sub.isMicroValid && sub.allIds.length > 0 && (
                                 <button
                                   type="button"
                                   onClick={() =>
                                     handleEqualizeMicroGroup(
-                                      sub.activeIds,
+                                      sub.allIds,
                                       `${catGroup.category} › ${sub.walletName}`
                                     )
                                   }
                                   className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:border-teal-500 hover:text-teal-700"
                                 >
                                   <Scale className="h-3 w-3" /> Equalizar 100%
+                                </button>
+                              )}
+
+                              {!catGroup.isCatSuspended && (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleSuspendWallet(catGroup.category, sub.walletName)}
+                                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                                    sub.isWalletDirectlySuspended
+                                      ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                                      : 'border-slate-300 bg-white text-slate-700 hover:border-amber-400 hover:bg-amber-50 hover:text-amber-800'
+                                  }`}
+                                >
+                                  {sub.isWalletDirectlySuspended ? (
+                                    <>
+                                      <PlayCircle className="h-3 w-3" /> Reativar Subcarteira
+                                    </>
+                                  ) : (
+                                    <>
+                                      <PauseCircle className="h-3 w-3" /> Suspender Subcarteira
+                                    </>
+                                  )}
                                 </button>
                               )}
                             </div>
@@ -1472,15 +1694,20 @@ export function SmartAportePage() {
                                   const catWallets = targets.wallets[pos.asset.category] || [];
                                   const currentWallet = targets.assetWallets[pos.asset.id] || 'Geral';
                                   const isIgnored = ignoredSet.has(pos.asset.id);
+                                  const isEffectivelySuspended = isIgnored || sub.isSectionSuspended;
                                   const effPct = plan.effectivePctByAsset.get(pos.asset.id) ?? 0;
 
                                   return (
                                     <tr
                                       key={pos.asset.id}
-                                      className={isIgnored ? 'bg-slate-50/70 opacity-60' : 'hover:bg-slate-50/60'}
+                                      className={
+                                        isEffectivelySuspended
+                                          ? 'bg-amber-50/35 opacity-70'
+                                          : 'hover:bg-slate-50/60'
+                                      }
                                     >
                                       <td className="px-3 py-2.5">
-                                        <div className="flex items-center gap-1.5">
+                                        <div className="flex flex-wrap items-center gap-1.5">
                                           <span className="font-mono-num font-bold text-slate-900">
                                             {pos.asset.ticker}
                                           </span>
@@ -1489,11 +1716,15 @@ export function SmartAportePage() {
                                               Novo (0 un.)
                                             </span>
                                           )}
-                                          {isIgnored && (
-                                            <span className="rounded-full bg-slate-200 px-1.5 py-0.5 text-[9px] font-semibold text-slate-600">
-                                              Ignorado
+                                          {isIgnored ? (
+                                            <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold text-amber-900">
+                                              <PauseCircle className="h-2.5 w-2.5" /> Aporte Suspenso
                                             </span>
-                                          )}
+                                          ) : sub.isSectionSuspended ? (
+                                            <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-100/70 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800">
+                                              Seção Suspensa
+                                            </span>
+                                          ) : null}
                                         </div>
                                       </td>
                                       <td className="px-3 py-2.5">
@@ -1538,7 +1769,7 @@ export function SmartAportePage() {
                                         />
                                       </td>
                                       <td className="px-3 py-2.5 text-right font-mono-num font-semibold text-teal-700">
-                                        {isIgnored ? '—' : formatPercent(effPct, 1)}
+                                        {isEffectivelySuspended ? '—' : formatPercent(effPct, 1)}
                                       </td>
                                       <td className="px-3 py-2.5 text-right font-mono-num text-slate-600">
                                         {pos.currentPriceOriginal > 0
@@ -1564,13 +1795,25 @@ export function SmartAportePage() {
                                           <button
                                             type="button"
                                             onClick={() => toggleIgnored(pos.asset.id)}
-                                            title={isIgnored ? 'Reativar no Smart Aporte' : 'Ignorar no Smart Aporte'}
-                                            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                                            title={
+                                              isIgnored
+                                                ? 'Reativar aportes neste ativo'
+                                                : 'Suspender aportes neste ativo'
+                                            }
+                                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors ${
+                                              isIgnored
+                                                ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                                                : 'border-slate-200 bg-white text-slate-600 hover:border-amber-400 hover:bg-amber-50 hover:text-amber-800'
+                                            }`}
                                           >
                                             {isIgnored ? (
-                                              <Eye className="h-3.5 w-3.5 text-teal-600" />
+                                              <>
+                                                <PlayCircle className="h-3 w-3" /> Reativar
+                                              </>
                                             ) : (
-                                              <EyeOff className="h-3.5 w-3.5" />
+                                              <>
+                                                <PauseCircle className="h-3 w-3" /> Suspender
+                                              </>
                                             )}
                                           </button>
                                           {pos.isPlannedOnly && (
