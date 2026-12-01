@@ -344,6 +344,26 @@ export function SmartAportePage() {
     });
   };
 
+  const handleUpdateAssetCategory = async (asset: Asset, newCat: AssetCategory) => {
+    if (asset.category === newCat) return;
+    await upsertAsset({
+      ...asset,
+      category: newCat,
+      isEmergencyReserve: newCat === 'Reserva de Emergência',
+      sector: asset.sector === 'Outros' ? inferAssetSector(asset.ticker, newCat) : asset.sector,
+    });
+    const currentWallet = targets.assetWallets[asset.id];
+    const validNewWallets = targets.wallets[newCat] || [];
+    if (currentWallet && !validNewWallets.includes(currentWallet)) {
+      const nextAssetWallets = { ...targets.assetWallets };
+      delete nextAssetWallets[asset.id];
+      await updateSettings({
+        targets: { ...targets, assetWallets: nextAssetWallets },
+      });
+    }
+    notify(`Classe de ${asset.ticker} alterada para ${newCat}.`, 'success');
+  };
+
   const handleAddSubWallet = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = newWalletName.trim();
@@ -1126,7 +1146,17 @@ export function SmartAportePage() {
                           )}
                         </div>
                       </td>
-                      <td className="px-3 py-2.5 text-slate-600">{pos.asset.category}</td>
+                      <td className="px-3 py-2.5">
+                        <select
+                          value={pos.asset.category}
+                          onChange={(e) => handleUpdateAssetCategory(pos.asset, e.target.value as AssetCategory)}
+                          className="rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 focus:border-teal-600 focus:outline-none"
+                        >
+                          {CATEGORIES.map((c) => (
+                            <option key={c} value={c}>{c}</option>
+                          ))}
+                        </select>
+                      </td>
                       <td className="px-3 py-2.5">
                         <select
                           value={currentWallet}
