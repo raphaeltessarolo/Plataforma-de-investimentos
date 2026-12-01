@@ -251,6 +251,7 @@ async function startServer() {
         maxDebtEbitda: numOrUndef(req.query.maxDebtEbitda),
         minLiquidity: numOrUndef(req.query.minLiquidity),
         minNetMargin: numOrUndef(req.query.minNetMargin),
+        maxPvp: numOrUndef(req.query.maxPvp),
       });
       res.json(data);
     } catch (err: any) {

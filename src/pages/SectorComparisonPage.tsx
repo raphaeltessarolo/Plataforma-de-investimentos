@@ -42,6 +42,7 @@ export function SectorComparisonPage() {
   const [maxDebtEbitda, setMaxDebtEbitda] = useState(6);
   const [minLiquidity, setMinLiquidity] = useState(0);
   const [minNetMargin, setMinNetMargin] = useState(0);
+  const [maxPvp, setMaxPvp] = useState(15); // >= 15 means Sem limite
   const [sortKey, setSortKey] = useState<SortKey>('roe');
   const [sortAsc, setSortAsc] = useState(false);
 
@@ -117,13 +118,14 @@ export function SectorComparisonPage() {
         if (c.multiples.dividaLiquidaEbitda > maxDebtEbitda) return false;
         if (c.multiples.liquidezCorrente < minLiquidity) return false;
         if (c.multiples.margemLiquida < minNetMargin) return false;
+        if (maxPvp < 15 && c.multiples.pvp > maxPvp) return false;
         return true;
       })
       .sort((a, b) => {
         const diff = (a.multiples[sortKey] || 0) - (b.multiples[sortKey] || 0);
         return sortAsc ? diff : -diff;
       });
-  }, [companies, sector, search, minRoe, minRoic, maxDebtEbitda, minLiquidity, minNetMargin, sortKey, sortAsc]);
+  }, [companies, sector, search, minRoe, minRoic, maxDebtEbitda, minLiquidity, minNetMargin, maxPvp, sortKey, sortAsc]);
 
   const activeBenchmark = useMemo<SectorBenchmark>(() => {
     if (sector !== 'Todos') {
@@ -143,24 +145,25 @@ export function SectorComparisonPage() {
       margemEbitda: avg((m) => m.margemEbitda),
       dividaLiquidaEbitda: avg((m) => m.dividaLiquidaEbitda),
       liquidezCorrente: avg((m) => m.liquidezCorrente),
+      pvp: avg((m) => m.pvp),
       updatedAt: new Date().toISOString(),
     };
   }, [sector, benchmarks, filteredCompanies, companies]);
 
-  const filtersSignature = `${sector}|${search}|${minRoe}|${minRoic}|${maxDebtEbitda}|${minLiquidity}|${minNetMargin}|${filteredCompanies.length}`;
+  const filtersSignature = `${sector}|${search}|${minRoe}|${minRoic}|${maxDebtEbitda}|${minLiquidity}|${minNetMargin}|${maxPvp}|${filteredCompanies.length}`;
 
   useEffect(() => {
     if (selectedBundle) return;
     registerScreenContext({
-      summary: `Screener (${sector}): ${filteredCompanies.length} empresas filtradas (ROE >= ${minRoe}%, ROIC >= ${minRoic}%, Dív/EBITDA <= ${maxDebtEbitda}x).`,
+      summary: `Screener (${sector}): ${filteredCompanies.length} empresas filtradas (ROE >= ${minRoe}%, ROIC >= ${minRoic}%, Dív/EBITDA <= ${maxDebtEbitda}x${maxPvp < 15 ? `, P/VP <= ${maxPvp.toFixed(1)}x` : ''}).`,
       data: {
         sector,
         filteredCount: filteredCompanies.length,
         topTickers: filteredCompanies.slice(0, 6).map((c) => c.ticker),
-        filters: { minRoe, minRoic, maxDebtEbitda, minLiquidity, minNetMargin },
+        filters: { minRoe, minRoic, maxDebtEbitda, minLiquidity, minNetMargin, maxPvp: maxPvp < 15 ? maxPvp : null },
       },
     });
-  }, [sector, filteredCompanies, minRoe, minRoic, maxDebtEbitda, minLiquidity, minNetMargin, selectedBundle, registerScreenContext]);
+  }, [sector, filteredCompanies, minRoe, minRoic, maxDebtEbitda, minLiquidity, minNetMargin, maxPvp, selectedBundle, registerScreenContext]);
 
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) setSortAsc((v) => !v);
@@ -271,14 +274,14 @@ export function SectorComparisonPage() {
         </div>
       )}
 
-      {/* 6 Sector Benchmark KPIs */}
+      {/* Sector Benchmark KPIs */}
       <div>
         <div className="mb-2 flex items-center justify-between text-xs">
           <span className="font-semibold text-slate-700">
             Benchmarks Setoriais — {activeBenchmark.sector} ({activeBenchmark.companyCount} empresas)
           </span>
         </div>
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
           {[
             { key: 'ROE' as const, label: 'ROE Médio', value: formatPercent(activeBenchmark.roe, 1) },
             { key: 'ROIC' as const, label: 'ROIC Médio', value: formatPercent(activeBenchmark.roic, 1) },
@@ -286,6 +289,14 @@ export function SectorComparisonPage() {
             { key: 'MARGEM_EBITDA' as const, label: 'Margem EBITDA', value: formatPercent(activeBenchmark.margemEbitda, 1) },
             { key: 'DIV_LIQ_EBITDA' as const, label: 'Dív. Líq./EBITDA', value: `${activeBenchmark.dividaLiquidaEbitda.toFixed(2)}x` },
             { key: 'LIQUIDEZ_CORRENTE' as const, label: 'Liq. Corrente', value: `${activeBenchmark.liquidezCorrente.toFixed(2)}x` },
+            {
+              key: 'PVP' as const,
+              label: 'P/VP Médio',
+              value:
+                typeof activeBenchmark.pvp === 'number' && activeBenchmark.pvp > 0
+                  ? `${activeBenchmark.pvp.toFixed(2)}x`
+                  : '—',
+            },
           ].map((kpi) => (
             <div key={kpi.key} className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs">
               <div className="text-[11px] font-medium text-slate-500">
@@ -314,6 +325,7 @@ export function SectorComparisonPage() {
               setMaxDebtEbitda(6);
               setMinLiquidity(0);
               setMinNetMargin(0);
+              setMaxPvp(15);
             }}
             className="text-xs font-semibold text-teal-700 hover:underline"
           >
@@ -422,6 +434,23 @@ export function SectorComparisonPage() {
               className="mt-2 w-full accent-teal-600"
             />
           </div>
+          <div>
+            <div className="flex justify-between text-[11px] font-semibold text-slate-600">
+              <span>P/VP Máximo</span>
+              <span className="font-mono-num text-teal-700">
+                {maxPvp >= 15 ? 'Sem limite' : `${maxPvp.toFixed(1)}x`}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0.5}
+              max={15}
+              step={0.1}
+              value={maxPvp}
+              onChange={(e) => setMaxPvp(Number(e.target.value))}
+              className="mt-2 w-full accent-teal-600"
+            />
+          </div>
         </div>
       </div>
 
@@ -429,7 +458,15 @@ export function SectorComparisonPage() {
       <ScreenerAIAnalysisPanel
         companies={filteredCompanies}
         filtersSignature={filtersSignature}
-        filtersObject={{ sector, minRoe, minRoic, maxDebtEbitda, minLiquidity, minNetMargin }}
+        filtersObject={{
+          sector,
+          minRoe,
+          minRoic,
+          maxDebtEbitda,
+          minLiquidity,
+          minNetMargin,
+          maxPvp: maxPvp < 15 ? maxPvp : undefined,
+        }}
         sectorBenchmark={activeBenchmark}
         onSelectTicker={openCompanyDrawer}
       />
@@ -463,12 +500,17 @@ export function SectorComparisonPage() {
                 </th>
                 <th className="px-3 py-3 text-right">
                   <button type="button" onClick={() => toggleSort('pl')} className="inline-flex items-center gap-1 hover:text-slate-900">
-                    P/L <ArrowUpDown className="h-3 w-3" />
+                    <IndicatorTooltip indicatorKey="PL" label="P/L" /> <ArrowUpDown className="h-3 w-3" />
+                  </button>
+                </th>
+                <th className="px-3 py-3 text-right">
+                  <button type="button" onClick={() => toggleSort('pvp')} className="inline-flex items-center gap-1 hover:text-slate-900">
+                    <IndicatorTooltip indicatorKey="PVP" label="P/VP" /> <ArrowUpDown className="h-3 w-3" />
                   </button>
                 </th>
                 <th className="px-3 py-3 text-right">
                   <button type="button" onClick={() => toggleSort('dy')} className="inline-flex items-center gap-1 hover:text-slate-900">
-                    DY <ArrowUpDown className="h-3 w-3" />
+                    <IndicatorTooltip indicatorKey="DY" label="DY" /> <ArrowUpDown className="h-3 w-3" />
                   </button>
                 </th>
                 <th className="px-4 py-3">Diagnóstico Automático</th>
@@ -477,14 +519,14 @@ export function SectorComparisonPage() {
             <tbody className="divide-y divide-slate-100">
               {loading && (
                 <tr>
-                  <td colSpan={8} className="px-4 py-10 text-center text-slate-500">
+                  <td colSpan={9} className="px-4 py-10 text-center text-slate-500">
                     Carregando base fundamentalista...
                   </td>
                 </tr>
               )}
               {!loading && filteredCompanies.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="px-4 py-10 text-center text-slate-500">
+                  <td colSpan={9} className="px-4 py-10 text-center text-slate-500">
                     Nenhuma empresa corresponde aos filtros selecionados.
                   </td>
                 </tr>
@@ -519,7 +561,16 @@ export function SectorComparisonPage() {
                     {c.multiples.dividaLiquidaEbitda.toFixed(2)}x
                   </td>
                   <td className="px-3 py-3 text-right font-mono-num text-slate-700">
-                    {c.multiples.pl.toFixed(1)}x
+                    {c.multiples.pl > 0 ? `${c.multiples.pl.toFixed(1)}x` : '—'}
+                  </td>
+                  <td
+                    className={`px-3 py-3 text-right font-mono-num font-semibold ${
+                      c.multiples.pvp > 0 && c.multiples.pvp <= 1
+                        ? 'text-emerald-700'
+                        : 'text-slate-700'
+                    }`}
+                  >
+                    {c.multiples.pvp > 0 ? `${c.multiples.pvp.toFixed(2)}x` : '—'}
                   </td>
                   <td className="px-3 py-3 text-right font-mono-num font-medium text-teal-700">
                     {formatPercent(c.multiples.dy, 1)}

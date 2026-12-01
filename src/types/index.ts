@@ -259,6 +259,7 @@ export interface SectorBenchmark {
   margemEbitda: number;
   dividaLiquidaEbitda: number;
   liquidezCorrente: number;
+  pvp?: number;
   updatedAt: string;
 }
 

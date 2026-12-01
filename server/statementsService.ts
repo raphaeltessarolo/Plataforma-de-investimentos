@@ -769,6 +769,7 @@ function buildBundleForProfile(profile: SeedCompanyProfile): CompanyStatementsBu
       margemEbitda: ltmMultiples.margemEbitda,
       dividaLiquidaEbitda: ltmMultiples.dividaLiquidaEbitda,
       liquidezCorrente: ltmMultiples.liquidezCorrente,
+      pvp: ltmMultiples.pvp,
       updatedAt: new Date().toISOString(),
     },
     peers: [],
@@ -798,6 +799,7 @@ export function recalculateSectorBenchmarks() {
       margemEbitda: avg((m) => m.margemEbitda),
       dividaLiquidaEbitda: avg((m) => m.dividaLiquidaEbitda),
       liquidezCorrente: avg((m) => m.liquidezCorrente),
+      pvp: avg((m) => m.pvp),
       updatedAt: new Date().toISOString(),
     });
   }
@@ -840,6 +842,7 @@ export function queryScreener(filters?: {
   maxDebtEbitda?: number;
   minLiquidity?: number;
   minNetMargin?: number;
+  maxPvp?: number;
 }) {
   let items = Array.from(statementsStore.values()).map((b) => b.ltm);
 
@@ -866,6 +869,9 @@ export function queryScreener(filters?: {
   }
   if (typeof filters?.minNetMargin === 'number') {
     items = items.filter((c) => c.multiples.margemLiquida >= filters.minNetMargin!);
+  }
+  if (typeof filters?.maxPvp === 'number') {
+    items = items.filter((c) => c.multiples.pvp <= filters.maxPvp!);
   }
 
   const benchmarks = Array.from(benchmarksStore.values()).sort((a, b) => a.sector.localeCompare(b.sector));
