@@ -8,6 +8,8 @@ import {
   Eye,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
+  Scale,
   Sliders,
   Plus,
   Trash2,
@@ -578,11 +580,149 @@ export function SmartAportePage() {
 
   const totalMacroSum = CATEGORIES.reduce((s, c) => s + Number(targets.macro[c] || 0), 0);
 
-  const visibleSmartPositions = useMemo(() => {
-    return smartPositions
-      .filter((p) => categoryFilter === 'Todas' || p.asset.category === categoryFilter)
-      .sort((a, b) => a.asset.category.localeCompare(b.asset.category) || a.asset.ticker.localeCompare(b.asset.ticker));
-  }, [smartPositions, categoryFilter]);
+  const distribute100 = (count: number): number[] => {
+    if (count <= 0) return [];
+    const base = Math.floor((10000 / count)) / 100;
+    const arr = Array(count).fill(base);
+    let remainderCents = Math.round((100 - base * count) * 100);
+    for (let i = 0; i < count && remainderCents > 0; i++) {
+      arr[i] = Number((arr[i] + 0.01).toFixed(2));
+      remainderCents -= 1;
+    }
+    return arr;
+  };
+
+  const handleEqualizeMicroGroup = async (assetIds: string[], groupLabel: string) => {
+    if (assetIds.length === 0) return;
+    const shares = distribute100(assetIds.length);
+    const nextMicro = { ...targets.micro };
+    assetIds.forEach((id, idx) => {
+      nextMicro[id] = shares[idx];
+    });
+    await updateSettings({ targets: { ...targets, micro: nextMicro } });
+    notify(`Pesos Micro de "${groupLabel}" equalizados para somar 100%.`, 'success');
+  };
+
+  const handleEqualizeMesoCategory = async (cat: AssetCategory) => {
+    const wallets = targets.wallets[cat] || [];
+    if (wallets.length === 0) return;
+    const shares = distribute100(wallets.length);
+    const nextMeso = { ...targets.meso };
+    wallets.forEach((w, idx) => {
+      nextMeso[w] = shares[idx];
+    });
+    await updateSettings({ targets: { ...targets, meso: nextMeso } });
+    notify(`Subcarteiras (Meso) de ${cat} equalizadas para somar 100%.`, 'success');
+  };
+
+  // Hierarchical grouping: Classe (Macro) -> Subcarteira (Meso) -> Ativos (Micro) + 100% sum validation
+  const { groupedCategories, weightAlerts } = useMemo(() => {
+    const alerts: Array<{
+      level: 'Macro' | 'Meso' | 'Micro';
+      label: string;
+      sum: number;
+      diff: number;
+    }> = [];
+
+    if (Math.abs(totalMacroSum - 100) >= 0.05) {
+      alerts.push({
+        level: 'Macro',
+        label: 'Metas Macro (Classes de Ativo)',
+        sum: Number(totalMacroSum.toFixed(2)),
+        diff: Number((totalMacroSum - 100).toFixed(2)),
+      });
+    }
+
+    const groups = CATEGORIES.map((cat) => {
+      const catItems = smartPositions.filter((p) => p.asset.category === cat);
+      const configuredWallets = targets.wallets[cat] || [];
+      const mesoSum =
+        configuredWallets.length > 0
+          ? Number(
+              configuredWallets.reduce((s, w) => s + Math.max(0, Number(targets.meso[w] ?? 0)), 0).toFixed(2)
+            )
+          : 100;
+      const mesoDiff = Number((mesoSum - 100).toFixed(2));
+      const isMesoValid = configuredWallets.length === 0 || Math.abs(mesoDiff) < 0.05;
+
+      if (configuredWallets.length > 0 && !isMesoValid) {
+        alerts.push({
+          level: 'Meso',
+          label: `${cat} (Subcarteiras Meso)`,
+          sum: mesoSum,
+          diff: mesoDiff,
+        });
+      }
+
+      // Collect all sub-buckets actually used by assets in this category (configured wallets sorted first, then 'Geral')
+      const usedWallets = new Set(catItems.map((p) => targets.assetWallets[p.asset.id] || 'Geral'));
+      const orderedWalletNames = [
+        ...configuredWallets.filter((w) => usedWallets.has(w)),
+        ...Array.from(usedWallets)
+          .filter((w) => w !== 'Geral' && !configuredWallets.includes(w))
+          .sort((a, b) => a.localeCompare(b)),
+        ...(usedWallets.has('Geral') ? ['Geral'] : []),
+      ];
+
+      const subGroups = orderedWalletNames.map((wName) => {
+        const items = catItems
+          .filter((p) => (targets.assetWallets[p.asset.id] || 'Geral') === wName)
+          .sort((a, b) => a.asset.ticker.localeCompare(b.asset.ticker));
+        const activeItems = items.filter((p) => !ignoredSet.has(p.asset.id));
+        const microSum = Number(
+          activeItems.reduce((s, p) => s + Math.max(0, Number(targets.micro[p.asset.id] ?? 25)), 0).toFixed(2)
+        );
+        const microDiff = Number((microSum - 100).toFixed(2));
+        const isMicroValid = activeItems.length === 0 || Math.abs(microDiff) < 0.05;
+        const mesoTargetPct =
+          wName !== 'Geral' && targets.meso[wName] !== undefined
+            ? Number(targets.meso[wName])
+            : configuredWallets.length === 0
+            ? 100
+            : undefined;
+
+        if (activeItems.length > 0 && !isMicroValid) {
+          alerts.push({
+            level: 'Micro',
+            label: `${cat} › ${wName}`,
+            sum: microSum,
+            diff: microDiff,
+          });
+        }
+
+        return {
+          walletName: wName,
+          mesoTargetPct,
+          items,
+          activeIds: activeItems.map((p) => p.asset.id),
+          microSum,
+          microDiff,
+          isMicroValid,
+        };
+      });
+
+      return {
+        category: cat,
+        macroPct: Number(targets.macro[cat] || 0),
+        configuredWallets,
+        mesoSum,
+        mesoDiff,
+        isMesoValid,
+        totalAssets: catItems.length,
+        subGroups,
+      };
+    });
+
+    return { groupedCategories: groups, weightAlerts: alerts };
+  }, [smartPositions, targets, ignoredSet, totalMacroSum]);
+
+  const visibleGroupedCategories = useMemo(
+    () =>
+      groupedCategories.filter(
+        (g) => g.totalAssets > 0 && (categoryFilter === 'Todas' || g.category === categoryFilter)
+      ),
+    [groupedCategories, categoryFilter]
+  );
 
   const walletsForNewAssetCat = targets.wallets[newCategory] || [];
 
@@ -600,17 +740,22 @@ export function SmartAportePage() {
           {[
             { id: 'plan', label: 'Plano de Aporte' },
             { id: 'macro', label: 'Metas Macro' },
-            { id: 'meso-micro', label: `Meso, Micro & Teto (${smartPositions.length})` },
+            { id: 'meso-micro', label: `Meso, Micro & Teto (${smartPositions.length})`, alerts: weightAlerts.length },
           ].map((t) => (
             <button
               key={t.id}
               type="button"
               onClick={() => setConfigTab(t.id as any)}
-              className={`rounded-md px-3 py-1.5 text-xs font-semibold ${
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold ${
                 configTab === t.id ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
               }`}
             >
               {t.label}
+              {t.alerts ? (
+                <span className="inline-flex items-center justify-center rounded-full bg-amber-400 px-1.5 py-0.5 text-[10px] font-bold text-slate-950">
+                  {t.alerts}
+                </span>
+              ) : null}
             </button>
           ))}
         </div>
@@ -863,6 +1008,47 @@ export function SmartAportePage() {
       {/* TAB 3: Meso, Micro & Ceiling Prices */}
       {configTab === 'meso-micro' && (
         <div className="space-y-5">
+          {/* Global 100% Weight Sum Validation Alert Banner */}
+          {weightAlerts.length > 0 ? (
+            <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 shadow-2xs">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                <div className="flex-1 space-y-1.5">
+                  <div className="font-bold">
+                    Atenção: {weightAlerts.length} grupo(s) com soma de pesos diferente de 100%
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {weightAlerts.map((al, idx) => (
+                      <span
+                        key={idx}
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono-num text-[11px] font-semibold ${
+                          al.diff > 0
+                            ? 'border border-red-200 bg-red-100 text-red-800'
+                            : 'border border-amber-300 bg-white text-amber-900'
+                        }`}
+                      >
+                        <span className="font-sans text-[10px] uppercase opacity-75">{al.level}</span>
+                        <span>{al.label}:</span>
+                        <span>{al.sum}%</span>
+                        <span>
+                          ({al.diff > 0 ? `excede ${al.diff}%` : `falta ${Math.abs(al.diff)}%`})
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                  <p className="text-[11px] text-amber-800">
+                    Ajuste os percentuais abaixo ou clique em <strong>Equalizar 100%</strong> no grupo desejado (enquanto não somar 100%, o plano normaliza os pesos proporcionalmente).
+                  </p>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/80 px-4 py-2.5 text-xs font-semibold text-emerald-800">
+              <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+              Todas as somas de pesos (Macro, Meso e Micro) estão exatamente em 100%!
+            </div>
+          )}
+
           {/* Card 1: Incluir Novo Ativo no Smart Aporte */}
           <div className="rounded-xl border border-teal-200 bg-white p-5 shadow-2xs space-y-4">
             <div>
@@ -1045,47 +1231,98 @@ export function SmartAportePage() {
               </button>
             </form>
 
-            {/* List existing sub-wallets */}
-            {CATEGORIES.some((c) => (targets.wallets[c] || []).length > 0) && (
-              <div className="flex flex-wrap gap-2 pt-1">
-                {CATEGORIES.flatMap((cat) =>
-                  (targets.wallets[cat] || []).map((wName) => (
+            {/* List existing sub-wallets grouped by category with live 100% Meso validation */}
+            {groupedCategories.some((g) => g.configuredWallets.length > 0) && (
+              <div className="space-y-2.5 pt-1">
+                {groupedCategories
+                  .filter((g) => g.configuredWallets.length > 0)
+                  .map((g) => (
                     <div
-                      key={`${cat}-${wName}`}
-                      className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs"
+                      key={`meso-grp-${g.category}`}
+                      className={`rounded-lg border p-3 ${
+                        g.isMesoValid ? 'border-slate-200 bg-slate-50/70' : 'border-amber-300 bg-amber-50/50'
+                      }`}
                     >
-                      <span className="text-[10px] font-semibold uppercase text-slate-400">{cat}:</span>
-                      <span className="font-semibold text-slate-800">{wName}</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={100}
-                        defaultValue={targets.meso[wName] ?? 50}
-                        onBlur={(e) => handleUpdateMesoPct(wName, Number(e.target.value) || 0)}
-                        className="w-14 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-right font-mono-num text-[11px]"
-                      />
-                      <span className="text-[10px] text-slate-500">%</span>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveSubWallet(cat, wName)}
-                        title="Remover subcarteira"
-                        className="rounded p-0.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-bold text-slate-800">{g.category}</span>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono-num text-[11px] font-semibold ${
+                              g.isMesoValid
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : g.mesoDiff > 0
+                                ? 'bg-red-100 text-red-800'
+                                : 'bg-amber-100 text-amber-900'
+                            }`}
+                          >
+                            {g.isMesoValid ? (
+                              <>
+                                <CheckCircle2 className="h-3 w-3" /> Soma Meso: 100%
+                              </>
+                            ) : (
+                              <>
+                                <AlertTriangle className="h-3 w-3" /> Soma Meso: {g.mesoSum}% (
+                                {g.mesoDiff > 0 ? `excede ${g.mesoDiff}%` : `falta ${Math.abs(g.mesoDiff)}%`})
+                              </>
+                            )}
+                          </span>
+                          {!g.isMesoValid && (
+                            <button
+                              type="button"
+                              onClick={() => handleEqualizeMesoCategory(g.category)}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:border-teal-500 hover:text-teal-700"
+                            >
+                              <Scale className="h-3 w-3" /> Equalizar 100%
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {g.configuredWallets.map((wName) => (
+                          <div
+                            key={`${g.category}-${wName}`}
+                            className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                          >
+                            <span className="font-semibold text-slate-800">{wName}</span>
+                            <input
+                              key={`meso-${wName}-${targets.meso[wName] ?? 50}`}
+                              type="number"
+                              step="0.01"
+                              min={0}
+                              max={100}
+                              defaultValue={targets.meso[wName] ?? 50}
+                              onBlur={(e) => handleUpdateMesoPct(wName, Number(e.target.value) || 0)}
+                              className="w-16 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-right font-mono-num text-[11px]"
+                            />
+                            <span className="text-[10px] text-slate-500">%</span>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveSubWallet(g.category, wName)}
+                              title="Remover subcarteira"
+                              className="rounded p-0.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
                     </div>
-                  ))
-                )}
+                  ))}
               </div>
             )}
           </div>
 
-          {/* Card 3: Pesos Micro e Preço Teto por Ativo */}
-          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs overflow-x-auto">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-bold text-slate-900">
-                Ativos no Smart Aporte — Subcarteira (Meso), Peso Micro e Preço Teto
-              </h2>
+          {/* Card 3: Pesos Micro e Preço Teto agrupados por Classe -> Subcarteira (Meso) */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">
+                  Ativos Agrupados por Classe &amp; Subcarteira (Meso / Micro / Teto)
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  Cada subcarteira exibe a soma automática dos pesos Micro e alerta caso fique acima ou abaixo de 100%
+                </p>
+              </div>
               <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-[11px] font-semibold">
                 {['Todas', ...CATEGORIES].map((cat) => (
                   <button
@@ -1102,133 +1339,265 @@ export function SmartAportePage() {
               </div>
             </div>
 
-            <table className="w-full text-left text-xs tabular-nums">
-              <thead className="border-b border-slate-200 bg-slate-50 text-[11px] uppercase text-slate-500">
-                <tr>
-                  <th className="px-3 py-2.5">Ativo</th>
-                  <th className="px-3 py-2.5">Classe</th>
-                  <th className="px-3 py-2.5">Subcarteira (Meso)</th>
-                  <th className="px-3 py-2.5 text-right">Peso Micro (%)</th>
-                  <th className="px-3 py-2.5 text-right">Meta Efetiva</th>
-                  <th className="px-3 py-2.5 text-right">Preço Atual</th>
-                  <th className="px-3 py-2.5 text-right">Preço Teto</th>
-                  <th className="px-3 py-2.5 text-right">Ações</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {visibleSmartPositions.length === 0 && (
-                  <tr>
-                    <td colSpan={8} className="px-4 py-8 text-center text-xs text-slate-400">
-                      Nenhum ativo nesta classe. Use o formulário acima para incluir novos ativos no Smart Aporte.
-                    </td>
-                  </tr>
-                )}
-                {visibleSmartPositions.map((pos) => {
-                  const catWallets = targets.wallets[pos.asset.category] || [];
-                  const currentWallet = targets.assetWallets[pos.asset.id] || 'Geral';
-                  const isIgnored = ignoredSet.has(pos.asset.id);
-                  const effPct = plan.effectivePctByAsset.get(pos.asset.id) ?? 0;
+            {visibleGroupedCategories.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-200 py-10 text-center text-xs text-slate-400">
+                Nenhum ativo nesta classe. Use o formulário acima para incluir novos ativos no Smart Aporte.
+              </div>
+            ) : (
+              <div className="space-y-5">
+                {visibleGroupedCategories.map((catGroup) => (
+                  <div
+                    key={catGroup.category}
+                    className="overflow-hidden rounded-xl border border-slate-200 bg-white"
+                  >
+                    {/* Category (Macro) Header */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-900 px-4 py-2.5 text-white">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-bold tracking-wide">{catGroup.category}</span>
+                        <span className="rounded-full bg-white/15 px-2 py-0.5 font-mono-num text-[10px] font-semibold text-teal-200">
+                          Meta Macro: {catGroup.macroPct}%
+                        </span>
+                        <span className="text-[11px] text-slate-300">
+                          · {catGroup.totalAssets} ativo(s)
+                        </span>
+                      </div>
+                      {catGroup.configuredWallets.length > 0 && (
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono-num text-[10px] font-semibold ${
+                            catGroup.isMesoValid
+                              ? 'bg-emerald-500/20 text-emerald-200'
+                              : 'bg-amber-400 text-slate-950'
+                          }`}
+                        >
+                          {catGroup.isMesoValid ? (
+                            <>Meso: 100% ✓</>
+                          ) : (
+                            <>
+                              <AlertTriangle className="h-3 w-3" /> Meso: {catGroup.mesoSum}% (
+                              {catGroup.mesoDiff > 0
+                                ? `+${catGroup.mesoDiff}%`
+                                : `falta ${Math.abs(catGroup.mesoDiff)}%`}
+                              )
+                            </>
+                          )}
+                        </span>
+                      )}
+                    </div>
 
-                  return (
-                    <tr key={pos.asset.id} className={isIgnored ? 'bg-slate-50/70 opacity-60' : 'hover:bg-slate-50/60'}>
-                      <td className="px-3 py-2.5">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-mono-num font-bold text-slate-900">{pos.asset.ticker}</span>
-                          {pos.isPlannedOnly && (
-                            <span className="rounded-full bg-teal-100 px-1.5 py-0.5 text-[9px] font-semibold text-teal-800">
-                              Novo (0 un.)
-                            </span>
-                          )}
-                          {isIgnored && (
-                            <span className="rounded-full bg-slate-200 px-1.5 py-0.5 text-[9px] font-semibold text-slate-600">
-                              Ignorado
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <select
-                          value={pos.asset.category}
-                          onChange={(e) => handleUpdateAssetCategory(pos.asset, e.target.value as AssetCategory)}
-                          className="rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 focus:border-teal-600 focus:outline-none"
-                        >
-                          {CATEGORIES.map((c) => (
-                            <option key={c} value={c}>{c}</option>
-                          ))}
-                        </select>
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <select
-                          value={currentWallet}
-                          onChange={(e) => handleUpdateAssetWallet(pos.asset.id, e.target.value)}
-                          className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700"
-                        >
-                          <option value="Geral">Geral</option>
-                          {catWallets.map((w) => (
-                            <option key={w} value={w}>{w}</option>
-                          ))}
-                        </select>
-                      </td>
-                      <td className="px-3 py-2.5 text-right">
-                        <input
-                          key={`micro-${pos.asset.id}-${targets.micro[pos.asset.id] ?? 25}`}
-                          type="number"
-                          min={0}
-                          max={100}
-                          defaultValue={targets.micro[pos.asset.id] ?? 25}
-                          onBlur={(e) => handleUpdateMicro(pos.asset.id, Number(e.target.value) || 0)}
-                          className="w-20 rounded border border-slate-300 px-2 py-1 text-right font-mono-num text-xs"
-                        />
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono-num font-semibold text-teal-700">
-                        {isIgnored ? '—' : formatPercent(effPct, 1)}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono-num text-slate-600">
-                        {pos.currentPriceOriginal > 0
-                          ? maskCurrency(pos.currentPriceOriginal, pos.asset.currency)
-                          : '—'}
-                      </td>
-                      <td className="px-3 py-2.5 text-right">
-                        <input
-                          key={`ceil-${pos.asset.id}-${targets.ceilingPrices[pos.asset.id] ?? pos.asset.ceilingPrice ?? ''}`}
-                          type="number"
-                          step="0.01"
-                          defaultValue={targets.ceilingPrices[pos.asset.id] ?? pos.asset.ceilingPrice ?? ''}
-                          onBlur={(e) => {
-                            const raw = e.target.value.trim();
-                            handleUpdateCeiling(pos.asset.id, raw === '' ? 0 : Number(raw) || 0);
-                          }}
-                          placeholder="Opcional"
-                          className="w-24 rounded border border-slate-300 px-2 py-1 text-right font-mono-num text-xs"
-                        />
-                      </td>
-                      <td className="px-3 py-2.5 text-right">
-                        <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => toggleIgnored(pos.asset.id)}
-                            title={isIgnored ? 'Reativar no Smart Aporte' : 'Ignorar no Smart Aporte'}
-                            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                    {/* Sub-wallets (Meso) inside Category */}
+                    <div className="divide-y divide-slate-200">
+                      {catGroup.subGroups.map((sub) => (
+                        <div key={`${catGroup.category}-${sub.walletName}`}>
+                          {/* Sub-wallet Header with Automatic Micro Sum & Alert */}
+                          <div
+                            className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs ${
+                              sub.isMicroValid
+                                ? 'bg-slate-50 text-slate-800'
+                                : sub.microDiff > 0
+                                ? 'bg-red-50/80 text-red-950'
+                                : 'bg-amber-50/80 text-amber-950'
+                            }`}
                           >
-                            {isIgnored ? <Eye className="h-3.5 w-3.5 text-teal-600" /> : <EyeOff className="h-3.5 w-3.5" />}
-                          </button>
-                          {pos.isPlannedOnly && (
-                            <button
-                              type="button"
-                              onClick={() => handleRemovePlannedAsset(pos.asset.id, pos.asset.ticker)}
-                              title="Remover ativo planejado do Smart Aporte"
-                              className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-bold">Subcarteira: {sub.walletName}</span>
+                              {sub.mesoTargetPct !== undefined && (
+                                <span className="rounded bg-white/80 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-slate-600 ring-1 ring-slate-200">
+                                  Meso: {sub.mesoTargetPct}%
+                                </span>
+                              )}
+                              <span className="text-[11px] text-slate-500">
+                                ({sub.items.length} ativo{sub.items.length > 1 ? 's' : ''})
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono-num text-[11px] font-bold ${
+                                  sub.isMicroValid
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : sub.microDiff > 0
+                                    ? 'bg-red-100 text-red-800'
+                                    : 'bg-amber-100 text-amber-900'
+                                }`}
+                              >
+                                {sub.isMicroValid ? (
+                                  <>
+                                    <CheckCircle2 className="h-3 w-3" /> Soma Micro: {sub.microSum}%
+                                  </>
+                                ) : (
+                                  <>
+                                    <AlertTriangle className="h-3 w-3" /> Soma Micro: {sub.microSum}% (
+                                    {sub.microDiff > 0
+                                      ? `excede ${sub.microDiff}%`
+                                      : `falta ${Math.abs(sub.microDiff)}%`}
+                                    )
+                                  </>
+                                )}
+                              </span>
+
+                              {!sub.isMicroValid && sub.activeIds.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleEqualizeMicroGroup(
+                                      sub.activeIds,
+                                      `${catGroup.category} › ${sub.walletName}`
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:border-teal-500 hover:text-teal-700"
+                                >
+                                  <Scale className="h-3 w-3" /> Equalizar 100%
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Assets Table for this (Category, Sub-wallet) */}
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left text-xs tabular-nums">
+                              <thead className="border-y border-slate-100 bg-white text-[10px] uppercase text-slate-400">
+                                <tr>
+                                  <th className="px-3 py-2">Ativo</th>
+                                  <th className="px-3 py-2">Classe</th>
+                                  <th className="px-3 py-2">Subcarteira (Meso)</th>
+                                  <th className="px-3 py-2 text-right">Peso Micro (%)</th>
+                                  <th className="px-3 py-2 text-right">Meta Efetiva</th>
+                                  <th className="px-3 py-2 text-right">Preço Atual</th>
+                                  <th className="px-3 py-2 text-right">Preço Teto</th>
+                                  <th className="px-3 py-2 text-right">Ações</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100">
+                                {sub.items.map((pos) => {
+                                  const catWallets = targets.wallets[pos.asset.category] || [];
+                                  const currentWallet = targets.assetWallets[pos.asset.id] || 'Geral';
+                                  const isIgnored = ignoredSet.has(pos.asset.id);
+                                  const effPct = plan.effectivePctByAsset.get(pos.asset.id) ?? 0;
+
+                                  return (
+                                    <tr
+                                      key={pos.asset.id}
+                                      className={isIgnored ? 'bg-slate-50/70 opacity-60' : 'hover:bg-slate-50/60'}
+                                    >
+                                      <td className="px-3 py-2.5">
+                                        <div className="flex items-center gap-1.5">
+                                          <span className="font-mono-num font-bold text-slate-900">
+                                            {pos.asset.ticker}
+                                          </span>
+                                          {pos.isPlannedOnly && (
+                                            <span className="rounded-full bg-teal-100 px-1.5 py-0.5 text-[9px] font-semibold text-teal-800">
+                                              Novo (0 un.)
+                                            </span>
+                                          )}
+                                          {isIgnored && (
+                                            <span className="rounded-full bg-slate-200 px-1.5 py-0.5 text-[9px] font-semibold text-slate-600">
+                                              Ignorado
+                                            </span>
+                                          )}
+                                        </div>
+                                      </td>
+                                      <td className="px-3 py-2.5">
+                                        <select
+                                          value={pos.asset.category}
+                                          onChange={(e) =>
+                                            handleUpdateAssetCategory(pos.asset, e.target.value as AssetCategory)
+                                          }
+                                          className="rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 focus:border-teal-600 focus:outline-none"
+                                        >
+                                          {CATEGORIES.map((c) => (
+                                            <option key={c} value={c}>
+                                              {c}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </td>
+                                      <td className="px-3 py-2.5">
+                                        <select
+                                          value={currentWallet}
+                                          onChange={(e) => handleUpdateAssetWallet(pos.asset.id, e.target.value)}
+                                          className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700"
+                                        >
+                                          <option value="Geral">Geral</option>
+                                          {catWallets.map((w) => (
+                                            <option key={w} value={w}>
+                                              {w}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </td>
+                                      <td className="px-3 py-2.5 text-right">
+                                        <input
+                                          key={`micro-${pos.asset.id}-${targets.micro[pos.asset.id] ?? 25}`}
+                                          type="number"
+                                          step="0.01"
+                                          min={0}
+                                          max={100}
+                                          defaultValue={targets.micro[pos.asset.id] ?? 25}
+                                          onBlur={(e) => handleUpdateMicro(pos.asset.id, Number(e.target.value) || 0)}
+                                          className="w-20 rounded border border-slate-300 px-2 py-1 text-right font-mono-num text-xs"
+                                        />
+                                      </td>
+                                      <td className="px-3 py-2.5 text-right font-mono-num font-semibold text-teal-700">
+                                        {isIgnored ? '—' : formatPercent(effPct, 1)}
+                                      </td>
+                                      <td className="px-3 py-2.5 text-right font-mono-num text-slate-600">
+                                        {pos.currentPriceOriginal > 0
+                                          ? maskCurrency(pos.currentPriceOriginal, pos.asset.currency)
+                                          : '—'}
+                                      </td>
+                                      <td className="px-3 py-2.5 text-right">
+                                        <input
+                                          key={`ceil-${pos.asset.id}-${targets.ceilingPrices[pos.asset.id] ?? pos.asset.ceilingPrice ?? ''}`}
+                                          type="number"
+                                          step="0.01"
+                                          defaultValue={targets.ceilingPrices[pos.asset.id] ?? pos.asset.ceilingPrice ?? ''}
+                                          onBlur={(e) => {
+                                            const raw = e.target.value.trim();
+                                            handleUpdateCeiling(pos.asset.id, raw === '' ? 0 : Number(raw) || 0);
+                                          }}
+                                          placeholder="Opcional"
+                                          className="w-24 rounded border border-slate-300 px-2 py-1 text-right font-mono-num text-xs"
+                                        />
+                                      </td>
+                                      <td className="px-3 py-2.5 text-right">
+                                        <div className="inline-flex items-center gap-1">
+                                          <button
+                                            type="button"
+                                            onClick={() => toggleIgnored(pos.asset.id)}
+                                            title={isIgnored ? 'Reativar no Smart Aporte' : 'Ignorar no Smart Aporte'}
+                                            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                                          >
+                                            {isIgnored ? (
+                                              <Eye className="h-3.5 w-3.5 text-teal-600" />
+                                            ) : (
+                                              <EyeOff className="h-3.5 w-3.5" />
+                                            )}
+                                          </button>
+                                          {pos.isPlannedOnly && (
+                                            <button
+                                              type="button"
+                                              onClick={() => handleRemovePlannedAsset(pos.asset.id, pos.asset.ticker)}
+                                              title="Remover ativo planejado do Smart Aporte"
+                                              className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                                            >
+                                              <Trash2 className="h-3.5 w-3.5" />
+                                            </button>
+                                          )}
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
                         </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
