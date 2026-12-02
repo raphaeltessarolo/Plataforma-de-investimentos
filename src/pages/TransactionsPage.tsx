@@ -470,7 +470,7 @@ export function TransactionsPage() {
           const rawProductStr = String(rawProductVal).trim();
           if (!rawProductStr || rawProductStr === '-') continue;
 
-          // Skip cancelled/rejected orders from broker reports (e.g. Tesouro Direto "Situação")
+          // Skip cancelled/rejected/open unexecuted orders from broker reports (e.g. "Status" / "Situação")
           const rawStatus = normalizeKey(
             String(pickCol(row, ['Situação', 'Situacao', 'Status', 'status']) || '')
           );
@@ -478,13 +478,16 @@ export function TransactionsPage() {
             rawStatus.includes('cancelad') ||
             rawStatus.includes('rejeitad') ||
             rawStatus.includes('expirad') ||
-            rawStatus.includes('estornad')
+            rawStatus.includes('estornad') ||
+            rawStatus.includes('nao executad') ||
+            rawStatus === 'aberta' ||
+            rawStatus === 'pendente'
           ) {
             skippedCancelled += 1;
             continue;
           }
 
-          // Check movement type (supports B3 Negociação, B3 Movimentação & Tesouro Direto broker exports)
+          // Check movement type (supports B3 Negociação, B3 Movimentação & broker order/Tesouro Direto exports)
           const rawMov = String(
             pickCol(row, ['Tipo de Movimentação', 'Tipo de Movimentacao', 'Movimentação', 'Movimentacao', 'Tipo', 'Operação', 'Operacao', 'type']) || ''
           ).trim();
@@ -537,6 +540,22 @@ export function TransactionsPage() {
               'Data da operacao',
               'Data Operação',
               'Data Operacao',
+              'Data de Execução',
+              'Data de Execucao',
+              'Data Execução',
+              'Data Execucao',
+              'Data Pregão',
+              'Data Pregao',
+              'Data do Pregão',
+              'Data do Pregao',
+              'Data da Solicitação',
+              'Data da Solicitacao',
+              'Data Solicitação',
+              'Data Solicitacao',
+              'Solicitação',
+              'Solicitacao',
+              'Data/Hora',
+              'Data e Hora',
               'Data',
               'date',
             ])
