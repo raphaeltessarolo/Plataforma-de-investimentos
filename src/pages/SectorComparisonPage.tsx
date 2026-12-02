@@ -64,6 +64,7 @@ export function SectorComparisonPage() {
   const [minLiquidity, setMinLiquidity] = useState(0);
   const [minNetMargin, setMinNetMargin] = useState(0);
   const [maxPvp, setMaxPvp] = useState(15); // >= 15 means Sem limite
+  const [minDy, setMinDy] = useState(0);
   const [sortKey, setSortKey] = useState<SortKey>('roe');
   const [sortAsc, setSortAsc] = useState(false);
   const [showAllRows, setShowAllRows] = useState(false);
@@ -172,6 +173,7 @@ export function SectorComparisonPage() {
         if (assetType === 'stocks' && minLiquidity > 0 && c.multiples.liquidezCorrente < minLiquidity) return false;
         if (minNetMargin > 0 && c.multiples.margemLiquida < minNetMargin) return false;
         if (maxPvp < 15 && (c.multiples.pvp <= 0 || c.multiples.pvp > maxPvp)) return false;
+        if (minDy > 0 && c.multiples.dy < minDy) return false;
         return true;
       })
       .sort((a, b) => {
@@ -197,6 +199,7 @@ export function SectorComparisonPage() {
     minLiquidity,
     minNetMargin,
     maxPvp,
+    minDy,
     sortKey,
     sortAsc,
     assetType,
@@ -234,7 +237,7 @@ export function SectorComparisonPage() {
     };
   }, [onlyMyPortfolio, sector, benchmarks, filteredCompanies, companies]);
 
-  const filtersSignature = `${assetType}|${onlyMyPortfolio}|${sector}|${search}|${minRoe}|${minRoic}|${maxDebtEbitda}|${minLiquidity}|${minNetMargin}|${maxPvp}|${filteredCompanies.length}`;
+  const filtersSignature = `${assetType}|${onlyMyPortfolio}|${sector}|${search}|${minRoe}|${minRoic}|${maxDebtEbitda}|${minLiquidity}|${minNetMargin}|${maxPvp}|${minDy}|${filteredCompanies.length}`;
 
   useEffect(() => {
     if (selectedBundle) return;
@@ -247,7 +250,15 @@ export function SectorComparisonPage() {
         dataSource,
         filteredCount: filteredCompanies.length,
         topTickers: filteredCompanies.slice(0, 6).map((c) => c.ticker),
-        filters: { minRoe, minRoic, maxDebtEbitda, minLiquidity, minNetMargin, maxPvp: maxPvp < 15 ? maxPvp : null },
+        filters: {
+          minRoe,
+          minRoic,
+          maxDebtEbitda,
+          minLiquidity,
+          minNetMargin,
+          maxPvp: maxPvp < 15 ? maxPvp : null,
+          minDy: minDy > 0 ? minDy : null,
+        },
       },
     });
   }, [
@@ -262,6 +273,7 @@ export function SectorComparisonPage() {
     minLiquidity,
     minNetMargin,
     maxPvp,
+    minDy,
     selectedBundle,
     registerScreenContext,
   ]);
@@ -518,6 +530,7 @@ export function SectorComparisonPage() {
               setMinLiquidity(0);
               setMinNetMargin(0);
               setMaxPvp(15);
+              setMinDy(0);
             }}
             className="text-xs font-semibold text-teal-700 hover:underline"
           >
@@ -653,6 +666,23 @@ export function SectorComparisonPage() {
               className="mt-2 w-full accent-teal-600"
             />
           </div>
+          <div>
+            <div className="flex justify-between text-[11px] font-semibold text-slate-600">
+              <span>DY Mínimo</span>
+              <span className="font-mono-num text-teal-700">
+                {minDy === 0 ? 'Todos' : `${minDy.toFixed(1)}%`}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={20}
+              step={0.5}
+              value={minDy}
+              onChange={(e) => setMinDy(Number(e.target.value))}
+              className="mt-2 w-full accent-teal-600"
+            />
+          </div>
         </div>
       </div>
 
@@ -670,6 +700,7 @@ export function SectorComparisonPage() {
           minLiquidity,
           minNetMargin,
           maxPvp: maxPvp < 15 ? maxPvp : undefined,
+          minDy: minDy > 0 ? minDy : undefined,
         }}
         sectorBenchmark={activeBenchmark}
         onSelectTicker={openCompanyDrawer}

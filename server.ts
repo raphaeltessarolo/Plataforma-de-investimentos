@@ -258,6 +258,7 @@ async function startServer() {
         minLiquidity: numOrUndef(req.query.minLiquidity),
         minNetMargin: numOrUndef(req.query.minNetMargin),
         maxPvp: numOrUndef(req.query.maxPvp),
+        minDy: numOrUndef(req.query.minDy),
       });
       res.json(data);
     } catch (err: any) {

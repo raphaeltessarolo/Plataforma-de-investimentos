@@ -1029,6 +1029,7 @@ export function queryScreener(filters?: {
   minLiquidity?: number;
   minNetMargin?: number;
   maxPvp?: number;
+  minDy?: number;
 }) {
   const isFii = filters?.assetType === 'fiis';
   const sourceStore = isFii ? fiiStatementsStore : statementsStore;
@@ -1063,6 +1064,9 @@ export function queryScreener(filters?: {
   if (typeof filters?.maxPvp === 'number') {
     items = items.filter((c) => c.multiples.pvp > 0 && c.multiples.pvp <= filters.maxPvp!);
   }
+  if (typeof filters?.minDy === 'number' && filters.minDy > 0) {
+    items = items.filter((c) => c.multiples.dy >= filters.minDy!);
+  }
 
   const benchmarks = Array.from(sourceBenchmarks.values()).sort((a, b) => a.sector.localeCompare(b.sector));
   const sectors = benchmarks.map((b) => b.sector);
@@ -1089,6 +1093,7 @@ export async function queryLiveScreener(filters?: {
   minLiquidity?: number;
   minNetMargin?: number;
   maxPvp?: number;
+  minDy?: number;
 }) {
   const assetType = filters?.assetType === 'fiis' ? 'fiis' : 'stocks';
   await refreshLiveScreenerUniverse(assetType, Boolean(filters?.forceRefresh));
