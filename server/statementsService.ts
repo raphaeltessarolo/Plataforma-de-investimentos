@@ -7,6 +7,13 @@ import type {
   SectorBenchmark,
   StatementMultiples,
 } from '../src/types/index.js';
+import {
+  fetchFundamentusAllFiis,
+  fetchFundamentusAllStocks,
+  fetchFundamentusCompanyDetail,
+  fiiRowToStatement,
+  stockRowToStatement,
+} from './fundamentusService.js';
 
 interface SeedCompanyProfile {
   ticker: string;
@@ -776,56 +783,234 @@ function buildBundleForProfile(profile: SeedCompanyProfile): CompanyStatementsBu
   };
 }
 
-export function recalculateSectorBenchmarks() {
+const fiiStatementsStore = new Map<string, CompanyStatementsBundle>();
+const fiiBenchmarksStore = new Map<string, SectorBenchmark>();
+const publishedTickers = new Set<string>();
+let liveStocksLoadedAt = 0;
+let liveFiisLoadedAt = 0;
+let liveStocksDataSource = 'Fallback Offline';
+let liveFiisDataSource = 'Fundamentus FIIs (B3 Ao Vivo)';
+const LIVE_UNIVERSE_TTL_MS = 20 * 60 * 1000;
+
+function computeBenchmarksForStore(
+  sourceStore: Map<string, CompanyStatementsBundle>,
+  targetBenchmarks: Map<string, SectorBenchmark>
+) {
   const bySector = new Map<string, MarketStatement[]>();
-  for (const bundle of statementsStore.values()) {
+  for (const bundle of sourceStore.values()) {
     const arr = bySector.get(bundle.sector) || [];
     arr.push(bundle.ltm);
     bySector.set(bundle.sector, arr);
   }
 
-  benchmarksStore.clear();
+  targetBenchmarks.clear();
   for (const [sector, items] of bySector.entries()) {
-    const n = items.length || 1;
-    const avg = (fn: (m: StatementMultiples) => number) =>
-      Number((items.reduce((s, item) => s + fn(item.multiples), 0) / n).toFixed(2));
+    // Average only reasonable non-outlier values so distorted negative/extreme ratios don't ruin benchmarks
+    const cleanAvg = (
+      fn: (m: StatementMultiples) => number,
+      predicate: (v: number) => boolean = (v) => Number.isFinite(v) && v !== 0
+    ) => {
+      const vals = items.map((i) => fn(i.multiples)).filter(predicate);
+      if (vals.length === 0) return 0;
+      return Number((vals.reduce((s, v) => s + v, 0) / vals.length).toFixed(2));
+    };
 
-    benchmarksStore.set(sector, {
+    targetBenchmarks.set(sector, {
       sector,
-      companyCount: n,
-      roe: avg((m) => m.roe),
-      roic: avg((m) => m.roic),
-      margemLiquida: avg((m) => m.margemLiquida),
-      margemEbitda: avg((m) => m.margemEbitda),
-      dividaLiquidaEbitda: avg((m) => m.dividaLiquidaEbitda),
-      liquidezCorrente: avg((m) => m.liquidezCorrente),
-      pvp: avg((m) => m.pvp),
+      companyCount: items.length,
+      roe: cleanAvg((m) => m.roe, (v) => v > -100 && v < 150 && v !== 0),
+      roic: cleanAvg((m) => m.roic, (v) => v > -100 && v < 150 && v !== 0),
+      margemLiquida: cleanAvg((m) => m.margemLiquida, (v) => v > -100 && v < 100 && v !== 0),
+      margemEbitda: cleanAvg((m) => m.margemEbitda, (v) => v > -100 && v < 100 && v !== 0),
+      dividaLiquidaEbitda: cleanAvg((m) => m.dividaLiquidaEbitda, (v) => v > -10 && v < 15 && v !== 0),
+      liquidezCorrente: cleanAvg((m) => m.liquidezCorrente, (v) => v > 0 && v < 20),
+      pvp: cleanAvg((m) => m.pvp, (v) => v > 0 && v < 25),
       updatedAt: new Date().toISOString(),
     });
   }
 }
 
-// Initialize default seed universe
+export function recalculateSectorBenchmarks() {
+  computeBenchmarksForStore(statementsStore, benchmarksStore);
+  computeBenchmarksForStore(fiiStatementsStore, fiiBenchmarksStore);
+}
+
+// Initialize minimal emergency fallback universe in case live network is temporarily unreachable at boot
 for (const profile of Object.values(SEED_PROFILES)) {
-  statementsStore.set(profile.ticker, buildBundleForProfile(profile));
+  const b = buildBundleForProfile(profile);
+  b.ltm.source = 'Fallback Offline (aguardando sincronização B3)';
+  statementsStore.set(profile.ticker, b);
 }
 recalculateSectorBenchmarks();
 
+function wrapLtmAsBundle(ltm: MarketStatement): CompanyStatementsBundle {
+  return {
+    ticker: ltm.ticker,
+    companyName: ltm.companyName,
+    sector: ltm.sector,
+    ltm,
+    quarterly: [],
+    annual: [
+      {
+        ...ltm,
+        id: `${ltm.ticker}_DFP_LTM`,
+        periodType: 'DFP',
+        periodLabel: ltm.periodLabel,
+      },
+    ],
+    benchmark: {
+      sector: ltm.sector,
+      companyCount: 1,
+      roe: ltm.multiples.roe,
+      roic: ltm.multiples.roic,
+      margemLiquida: ltm.multiples.margemLiquida,
+      margemEbitda: ltm.multiples.margemEbitda,
+      dividaLiquidaEbitda: ltm.multiples.dividaLiquidaEbitda,
+      liquidezCorrente: ltm.multiples.liquidezCorrente,
+      pvp: ltm.multiples.pvp,
+      updatedAt: ltm.updatedAt,
+    },
+    peers: [],
+  };
+}
+
+export async function refreshLiveScreenerUniverse(
+  assetType: 'stocks' | 'fiis' = 'stocks',
+  force = false
+): Promise<{ ok: boolean; count: number; dataSource: string }> {
+  if (assetType === 'fiis') {
+    if (!force && liveFiisLoadedAt > 0 && Date.now() - liveFiisLoadedAt < LIVE_UNIVERSE_TTL_MS && fiiStatementsStore.size > 0) {
+      return { ok: true, count: fiiStatementsStore.size, dataSource: liveFiisDataSource };
+    }
+    try {
+      const { liquidRows } = await fetchFundamentusAllFiis(force);
+      fiiStatementsStore.clear();
+      for (const row of liquidRows) {
+        const ltm = fiiRowToStatement(row);
+        fiiStatementsStore.set(row.ticker, wrapLtmAsBundle(ltm));
+      }
+      liveFiisLoadedAt = Date.now();
+      liveFiisDataSource = 'Fundamentus FIIs (B3 Ao Vivo)';
+      computeBenchmarksForStore(fiiStatementsStore, fiiBenchmarksStore);
+      return { ok: true, count: fiiStatementsStore.size, dataSource: liveFiisDataSource };
+    } catch {
+      return { ok: false, count: fiiStatementsStore.size, dataSource: liveFiisDataSource };
+    }
+  }
+
+  // Stocks
+  if (!force && liveStocksLoadedAt > 0 && Date.now() - liveStocksLoadedAt < LIVE_UNIVERSE_TTL_MS && statementsStore.size > 25) {
+    return { ok: true, count: statementsStore.size, dataSource: liveStocksDataSource };
+  }
+  try {
+    const { liquidRows } = await fetchFundamentusAllStocks(force);
+    // Keep any user-published PDF statements, replace old seed/stale live statements with fresh B3 data
+    const preserved = new Map<string, CompanyStatementsBundle>();
+    for (const ticker of publishedTickers) {
+      const existing = statementsStore.get(ticker);
+      if (existing) preserved.set(ticker, existing);
+    }
+
+    statementsStore.clear();
+    for (const row of liquidRows) {
+      const ltm = stockRowToStatement(row);
+      statementsStore.set(row.ticker, wrapLtmAsBundle(ltm));
+    }
+    for (const [ticker, bundle] of preserved.entries()) {
+      statementsStore.set(ticker, bundle);
+    }
+
+    liveStocksLoadedAt = Date.now();
+    liveStocksDataSource = 'Fundamentus (B3 Ao Vivo)';
+    computeBenchmarksForStore(statementsStore, benchmarksStore);
+    return { ok: true, count: statementsStore.size, dataSource: liveStocksDataSource };
+  } catch {
+    return { ok: false, count: statementsStore.size, dataSource: liveStocksDataSource };
+  }
+}
+
+export async function getLiveCompanyBundle(rawTicker: string): Promise<CompanyStatementsBundle | null> {
+  const clean = rawTicker.trim().toUpperCase().replace(/\.SA$/, '');
+  const ticker = /^[A-Z]{4}\d{1,2}F$/.test(clean) ? clean.slice(0, -1) : clean;
+  if (!ticker) return null;
+
+  // Preserve user-published official PDF release if present
+  if (publishedTickers.has(ticker) && statementsStore.has(ticker)) {
+    const b = statementsStore.get(ticker)!;
+    const benchmark = benchmarksStore.get(b.sector) || b.benchmark;
+    const peers = Array.from(statementsStore.values())
+      .filter((x) => x.sector === b.sector && x.ticker !== b.ticker)
+      .map((x) => x.ltm)
+      .slice(0, 12);
+    return { ...b, benchmark, peers };
+  }
+
+  // Ensure live screener universe is populated for accurate sector benchmarks & peers
+  await refreshLiveScreenerUniverse('stocks').catch(() => null);
+
+  // Fetch detailed live DRE + Balance Sheet + Indicators from Fundamentus detalhes.php
+  try {
+    const detailed = await fetchFundamentusCompanyDetail(ticker);
+    if (detailed) {
+      const isFii = detailed.sector.startsWith('FIIs —');
+      const targetStore = isFii ? fiiStatementsStore : statementsStore;
+      const targetBenchmarks = isFii ? fiiBenchmarksStore : benchmarksStore;
+      targetStore.set(ticker, detailed);
+      computeBenchmarksForStore(targetStore, targetBenchmarks);
+
+      const benchmark = targetBenchmarks.get(detailed.sector) || detailed.benchmark;
+      const peers = Array.from(targetStore.values())
+        .filter((x) => x.sector === detailed.sector && x.ticker !== detailed.ticker)
+        .map((x) => x.ltm)
+        .sort((a, b) => b.multiples.roe - a.multiples.roe)
+        .slice(0, 12);
+
+      return { ...detailed, benchmark, peers };
+    }
+  } catch {
+    // Fall through to cached table lookup if detail page timed out
+  }
+
+  // Fallback: check already loaded live stocks / FIIs table
+  const cachedStock = statementsStore.get(ticker);
+  if (cachedStock) {
+    const benchmark = benchmarksStore.get(cachedStock.sector) || cachedStock.benchmark;
+    const peers = Array.from(statementsStore.values())
+      .filter((x) => x.sector === cachedStock.sector && x.ticker !== cachedStock.ticker)
+      .map((x) => x.ltm)
+      .slice(0, 12);
+    return { ...cachedStock, benchmark, peers };
+  }
+
+  const cachedFii = fiiStatementsStore.get(ticker);
+  if (cachedFii) {
+    const benchmark = fiiBenchmarksStore.get(cachedFii.sector) || cachedFii.benchmark;
+    const peers = Array.from(fiiStatementsStore.values())
+      .filter((x) => x.sector === cachedFii.sector && x.ticker !== cachedFii.ticker)
+      .map((x) => x.ltm)
+      .slice(0, 12);
+    return { ...cachedFii, benchmark, peers };
+  }
+
+  return null;
+}
+
 export function getOrIngestCompanyBundle(rawTicker: string): CompanyStatementsBundle {
-  const ticker = rawTicker.trim().toUpperCase().replace(/\.SA$/, '').replace(/F$/, '');
-  let bundle = statementsStore.get(ticker);
+  const clean = rawTicker.trim().toUpperCase().replace(/\.SA$/, '');
+  const ticker = /^[A-Z]{4}\d{1,2}F$/.test(clean) ? clean.slice(0, -1) : clean;
+  let bundle = statementsStore.get(ticker) || fiiStatementsStore.get(ticker);
   if (!bundle) {
-    // Lazy Batch Fetching: generate 12T + 5A + LTM on demand
     const profile = SEED_PROFILES[ticker] || generateDynamicProfileForUnknownTicker(ticker);
     bundle = buildBundleForProfile(profile);
     statementsStore.set(ticker, bundle);
     recalculateSectorBenchmarks();
   }
 
-  const benchmark = benchmarksStore.get(bundle.sector) || bundle.benchmark;
+  const benchmark = benchmarksStore.get(bundle.sector) || fiiBenchmarksStore.get(bundle.sector) || bundle.benchmark;
   const peers = Array.from(statementsStore.values())
     .filter((b) => b.sector === bundle!.sector && b.ticker !== bundle!.ticker)
-    .map((b) => b.ltm);
+    .map((b) => b.ltm)
+    .slice(0, 12);
 
   return {
     ...bundle,
@@ -835,6 +1020,7 @@ export function getOrIngestCompanyBundle(rawTicker: string): CompanyStatementsBu
 }
 
 export function queryScreener(filters?: {
+  assetType?: 'stocks' | 'fiis';
   sector?: string;
   search?: string;
   minRoe?: number;
@@ -844,7 +1030,11 @@ export function queryScreener(filters?: {
   minNetMargin?: number;
   maxPvp?: number;
 }) {
-  let items = Array.from(statementsStore.values()).map((b) => b.ltm);
+  const isFii = filters?.assetType === 'fiis';
+  const sourceStore = isFii ? fiiStatementsStore : statementsStore;
+  const sourceBenchmarks = isFii ? fiiBenchmarksStore : benchmarksStore;
+
+  let items = Array.from(sourceStore.values()).map((b) => b.ltm);
 
   if (filters?.sector && filters.sector !== 'Todos') {
     items = items.filter((c) => c.sector === filters.sector);
@@ -855,34 +1045,54 @@ export function queryScreener(filters?: {
       (c) => c.ticker.includes(q) || c.companyName.toUpperCase().includes(q) || c.sector.toUpperCase().includes(q)
     );
   }
-  if (typeof filters?.minRoe === 'number') {
+  if (typeof filters?.minRoe === 'number' && filters.minRoe > 0) {
     items = items.filter((c) => c.multiples.roe >= filters.minRoe!);
   }
-  if (typeof filters?.minRoic === 'number') {
+  if (typeof filters?.minRoic === 'number' && filters.minRoic > 0) {
     items = items.filter((c) => c.multiples.roic >= filters.minRoic!);
   }
   if (typeof filters?.maxDebtEbitda === 'number') {
     items = items.filter((c) => c.multiples.dividaLiquidaEbitda <= filters.maxDebtEbitda!);
   }
-  if (typeof filters?.minLiquidity === 'number') {
+  if (typeof filters?.minLiquidity === 'number' && filters.minLiquidity > 0) {
     items = items.filter((c) => c.multiples.liquidezCorrente >= filters.minLiquidity!);
   }
-  if (typeof filters?.minNetMargin === 'number') {
+  if (typeof filters?.minNetMargin === 'number' && filters.minNetMargin > 0) {
     items = items.filter((c) => c.multiples.margemLiquida >= filters.minNetMargin!);
   }
   if (typeof filters?.maxPvp === 'number') {
-    items = items.filter((c) => c.multiples.pvp <= filters.maxPvp!);
+    items = items.filter((c) => c.multiples.pvp > 0 && c.multiples.pvp <= filters.maxPvp!);
   }
 
-  const benchmarks = Array.from(benchmarksStore.values()).sort((a, b) => a.sector.localeCompare(b.sector));
+  const benchmarks = Array.from(sourceBenchmarks.values()).sort((a, b) => a.sector.localeCompare(b.sector));
   const sectors = benchmarks.map((b) => b.sector);
 
   return {
-    companies: items.sort((a, b) => b.multiples.roe - a.multiples.roe),
+    companies: items.sort((a, b) => (isFii ? b.multiples.dy - a.multiples.dy : b.multiples.roe - a.multiples.roe)),
     benchmarks,
     sectors,
-    totalCount: statementsStore.size,
+    totalCount: sourceStore.size,
+    assetType: isFii ? ('fiis' as const) : ('stocks' as const),
+    dataSource: isFii ? liveFiisDataSource : liveStocksDataSource,
+    lastUpdatedAt: new Date((isFii ? liveFiisLoadedAt : liveStocksLoadedAt) || Date.now()).toISOString(),
   };
+}
+
+export async function queryLiveScreener(filters?: {
+  assetType?: 'stocks' | 'fiis';
+  forceRefresh?: boolean;
+  sector?: string;
+  search?: string;
+  minRoe?: number;
+  minRoic?: number;
+  maxDebtEbitda?: number;
+  minLiquidity?: number;
+  minNetMargin?: number;
+  maxPvp?: number;
+}) {
+  const assetType = filters?.assetType === 'fiis' ? 'fiis' : 'stocks';
+  await refreshLiveScreenerUniverse(assetType, Boolean(filters?.forceRefresh));
+  return queryScreener({ ...filters, assetType });
 }
 
 export function publishStatement(payload: {
@@ -968,6 +1178,7 @@ export function publishStatement(payload: {
 
   existing.companyName = statement.companyName;
   existing.sector = statement.sector;
+  publishedTickers.add(ticker);
   statementsStore.set(ticker, existing);
   recalculateSectorBenchmarks();
 

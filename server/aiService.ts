@@ -1,7 +1,11 @@
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 import type { Response } from 'express';
 import { fetchSingleQuote } from './marketService.js';
-import { getOrIngestCompanyBundle, queryScreener } from './statementsService.js';
+import {
+  getLiveCompanyBundle,
+  getOrIngestCompanyBundle,
+  queryLiveScreener,
+} from './statementsService.js';
 import { parseSinacorNotaCorretagemText } from './sinacorParser.js';
 
 const PRIMARY_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
@@ -840,11 +844,13 @@ async function executeGlobalChatTool(name: string, args: any, portfolioContext: 
       return q;
     }
     case 'get_company_statements': {
-      const bundle = getOrIngestCompanyBundle(String(args?.ticker || 'WEGE3'));
+      const ticker = String(args?.ticker || 'WEGE3');
+      const bundle = (await getLiveCompanyBundle(ticker)) || getOrIngestCompanyBundle(ticker);
       return {
         ticker: bundle.ticker,
         companyName: bundle.companyName,
         sector: bundle.sector,
+        source: bundle.ltm.source,
         ltm: {
           price: bundle.ltm.priceAtPeriod,
           marketCapMi: bundle.ltm.marketCap,
@@ -864,7 +870,7 @@ async function executeGlobalChatTool(name: string, args: any, portfolioContext: 
       };
     }
     case 'query_screener': {
-      const res = queryScreener({
+      const res = await queryLiveScreener({
         sector: args?.sector,
         minRoe: typeof args?.minRoe === 'number' ? args.minRoe : undefined,
         minRoic: typeof args?.minRoic === 'number' ? args.minRoic : undefined,
@@ -872,15 +878,18 @@ async function executeGlobalChatTool(name: string, args: any, portfolioContext: 
       });
       return {
         count: res.companies.length,
+        dataSource: res.dataSource,
         topCompanies: res.companies.slice(0, 8).map((c) => ({
           ticker: c.ticker,
           name: c.companyName,
           sector: c.sector,
+          price: c.priceAtPeriod,
           roe: c.multiples.roe,
           roic: c.multiples.roic,
           margemLiquida: c.multiples.margemLiquida,
           divLiqEbitda: c.multiples.dividaLiquidaEbitda,
           pl: c.multiples.pl,
+          pvp: c.multiples.pvp,
           dy: c.multiples.dy,
         })),
       };

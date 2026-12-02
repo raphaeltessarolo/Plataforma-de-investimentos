@@ -15,9 +15,9 @@ import {
 } from './server/marketService.js';
 import { getBinanceServerStatus, syncBinanceAccount } from './server/binanceService.js';
 import {
-  getOrIngestCompanyBundle,
+  getLiveCompanyBundle,
   publishStatement,
-  queryScreener,
+  queryLiveScreener,
 } from './server/statementsService.js';
 import {
   extractStatementFromPdfText,
@@ -179,7 +179,8 @@ async function startServer() {
       const ticker = req.params.ticker;
       let statementLtm: any = undefined;
       try {
-        statementLtm = getOrIngestCompanyBundle(ticker).ltm;
+        const liveBundle = await getLiveCompanyBundle(ticker);
+        statementLtm = liveBundle?.ltm;
       } catch {
         // ignore
       }
@@ -239,12 +240,16 @@ async function startServer() {
   });
 
   // =========================================================================
-  // 2. Demonstrativos & Screener
+  // 2. Demonstrativos & Screener (Dados Reais B3 · Fundamentus Ao Vivo)
   // =========================================================================
-  app.get('/api/statements/screener', (req, res) => {
+  app.get('/api/statements/screener', async (req, res) => {
     try {
       const numOrUndef = (v: any) => (v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : undefined);
-      const data = queryScreener({
+      const assetType = req.query.assetType === 'fiis' ? 'fiis' : 'stocks';
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const data = await queryLiveScreener({
+        assetType,
+        forceRefresh,
         sector: req.query.sector ? String(req.query.sector) : undefined,
         search: req.query.search ? String(req.query.search) : undefined,
         minRoe: numOrUndef(req.query.minRoe),
@@ -260,9 +265,15 @@ async function startServer() {
     }
   });
 
-  app.get('/api/statements/company/:ticker', (req, res) => {
+  app.get('/api/statements/company/:ticker', async (req, res) => {
     try {
-      const bundle = getOrIngestCompanyBundle(req.params.ticker);
+      const bundle = await getLiveCompanyBundle(req.params.ticker);
+      if (!bundle) {
+        res.status(404).json({
+          error: `Ativo "${req.params.ticker.toUpperCase()}" não encontrado na base real da B3/Fundamentus.`,
+        });
+        return;
+      }
       res.json(bundle);
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Erro ao carregar demonstrativos da empresa' });
@@ -329,7 +340,7 @@ async function startServer() {
       const { ticker, fundamentals } = req.body || {};
       let bundle: any;
       try {
-        if (ticker) bundle = getOrIngestCompanyBundle(ticker);
+        if (ticker) bundle = await getLiveCompanyBundle(ticker);
       } catch {
         // ignore
       }
@@ -371,7 +382,7 @@ async function startServer() {
   app.post('/api/ai/statement-analysis', async (req, res) => {
     try {
       const ticker = req.body?.ticker;
-      const bundle = req.body?.bundle || (ticker ? getOrIngestCompanyBundle(ticker) : null);
+      const bundle = req.body?.bundle || (ticker ? await getLiveCompanyBundle(ticker) : null);
       if (!bundle) {
         res.status(400).json({ error: 'Ticker ou bundle de demonstrativos obrigatório' });
         return;
