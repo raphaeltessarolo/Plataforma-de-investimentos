@@ -274,8 +274,11 @@ export function TradeScreenshotImportModal({
   const assetByTicker = useMemo(() => {
     const map = new Map<string, Asset>();
     for (const a of assets) {
-      map.set(a.ticker.toUpperCase(), a);
+      const up = a.ticker.trim().toUpperCase();
+      map.set(up, a);
+      if (/^[A-Z]{4}\d{1,2}F$/.test(up)) map.set(up.slice(0, -1), a);
       if (a.name) map.set(normalizeStr(a.name), a);
+      if (a.tesouroTitle) map.set(normalizeStr(a.tesouroTitle), a);
     }
     return map;
   }, [assets]);
@@ -352,18 +355,21 @@ export function TradeScreenshotImportModal({
   };
 
   const checkPossibleDuplicate = (ticker: string, date: string, type: 'buy' | 'sell', qty: number, unitPrice: number) => {
-    const clean = ticker.trim().toUpperCase();
+    let clean = ticker.trim().toUpperCase().replace(/\.SA$/, '');
+    if (/^[A-Z]{4}\d{1,2}F$/.test(clean)) clean = clean.slice(0, -1);
     if (!clean) return false;
     const asset = assetByTicker.get(clean) || assetByTicker.get(normalizeStr(ticker));
     if (!asset) return false;
-    return transactions.some(
-      (t) =>
-        t.asset_id === asset.id &&
-        t.date === date &&
-        t.type === type &&
-        Math.abs(t.quantity - qty) < 0.0005 &&
-        Math.abs(t.price - unitPrice) <= Math.max(0.05, unitPrice * 0.005)
-    );
+    const tDateMs = Date.parse(`${date.slice(0, 10)}T12:00:00Z`);
+    return transactions.some((t) => {
+      if (t.asset_id !== asset.id || t.type !== type) return false;
+      if (Math.abs(t.quantity - qty) >= 0.0005) return false;
+      if (Math.abs(t.price - unitPrice) > Math.max(0.05, unitPrice * 0.005)) return false;
+      if (t.date === date) return true;
+      const existingMs = Date.parse(`${t.date.slice(0, 10)}T12:00:00Z`);
+      if (!Number.isFinite(tDateMs) || !Number.isFinite(existingMs)) return false;
+      return Math.round(Math.abs(tDateMs - existingMs) / 86_400_000) <= 2;
+    });
   };
 
   const handleAnalyze = async () => {

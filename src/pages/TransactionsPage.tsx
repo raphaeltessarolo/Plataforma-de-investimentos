@@ -11,6 +11,11 @@ import { inferAssetSector } from '../utils/sectorCatalog';
 import { isBinanceSpreadsheet, parseBinanceSpreadsheet } from '../utils/binanceImport';
 import { BinanceSyncModal } from '../components/BinanceSyncModal';
 import { TradeScreenshotImportModal } from '../components/TradeScreenshotImportModal';
+import {
+  SpreadsheetImportMeta,
+  SpreadsheetImportPreviewModal,
+  StagedImportRow,
+} from '../components/SpreadsheetImportPreviewModal';
 
 const B3_ETF_TICKERS = new Set([
   'BOVA11', 'IVVB11', 'SMAL11', 'GOLD11', 'HASH11', 'QBTC11', 'QETH11', 'WRLD11',
@@ -49,7 +54,11 @@ function parseB3Date(val: unknown): string {
     return `${y}-${m}-${d}`;
   }
   if (typeof val === 'number' && val > 20000) {
-    // Excel serial date (integer day part represents calendar date independent of timezone)
+    // Use SheetJS native calendar parser first (exact day regardless of timezone/DST)
+    const parsedCode = (XLSX as any).SSF?.parse_date_code?.(val);
+    if (parsedCode && parsedCode.y && parsedCode.m && parsedCode.d) {
+      return `${parsedCode.y}-${String(parsedCode.m).padStart(2, '0')}-${String(parsedCode.d).padStart(2, '0')}`;
+    }
     const utcDays = Math.floor(val - 25569);
     return new Date(utcDays * 86_400_000).toISOString().slice(0, 10);
   }
@@ -69,6 +78,13 @@ function parseB3Date(val: unknown): string {
     return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
   }
   return todayISO();
+}
+
+function absDaysDiffISO(a: string, b: string): number {
+  const ta = Date.parse(`${a.slice(0, 10)}T12:00:00Z`);
+  const tb = Date.parse(`${b.slice(0, 10)}T12:00:00Z`);
+  if (!Number.isFinite(ta) || !Number.isFinite(tb)) return 9999;
+  return Math.round(Math.abs(ta - tb) / 86_400_000);
 }
 
 function normalizeBrokerName(raw: string): string {
@@ -136,6 +152,50 @@ function pickCol(row: Record<string, any>, aliases: string[]): any {
     const val = normalizedMap.get(normalizeKey(alias));
     if (val !== undefined && val !== null && String(val).trim() !== '') {
       return val;
+    }
+  }
+  return undefined;
+}
+
+function pickDateValue(row: Record<string, any>): any {
+  const exact = pickCol(row, [
+    'Data do Negócio',
+    'Data do Negocio',
+    'Data da operação',
+    'Data da Operação',
+    'Data da operacao',
+    'Data Operação',
+    'Data Operacao',
+    'Data de Execução',
+    'Data de Execucao',
+    'Data Execução',
+    'Data Execucao',
+    'Data Pregão',
+    'Data Pregao',
+    'Data do Pregão',
+    'Data do Pregao',
+    'Data da Solicitação',
+    'Data da Solicitacao',
+    'Data Solicitação',
+    'Data Solicitacao',
+    'Solicitação',
+    'Solicitacao',
+    'Data/Hora',
+    'Data e Hora',
+    'Data',
+    'date',
+  ]);
+  if (exact !== undefined) return exact;
+
+  // Fallback scanner: find any column whose header indicates trade/order date (skipping Validade/Vencimento/Liquidação/Emissão)
+  for (const [k, v] of Object.entries(row)) {
+    if (v === undefined || v === null || String(v).trim() === '') continue;
+    const nk = normalizeKey(k);
+    if (/(validade|vencimento|liquidacao|emissao|nascimento)/.test(nk)) continue;
+    if (/(data|dt\.?|solicit|pregao|execuc|negoci|horario)/.test(nk)) {
+      if (typeof v === 'number' && v > 20000 && v < 80000) return v;
+      if (v instanceof Date) return v;
+      if (typeof v === 'string' && /\d{1,4}[\/-]\d{1,2}[\/-]\d{2,4}/.test(v)) return v;
     }
   }
   return undefined;
@@ -252,6 +312,9 @@ export function TransactionsPage() {
   const [importing, setImporting] = useState(false);
   const [showBinanceModal, setShowBinanceModal] = useState(false);
   const [showScreenshotModal, setShowScreenshotModal] = useState(false);
+  const [importPreviewMeta, setImportPreviewMeta] = useState<SpreadsheetImportMeta | null>(null);
+  const [stagedImportRows, setStagedImportRows] = useState<StagedImportRow[]>([]);
+  const [savingPreview, setSavingPreview] = useState(false);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [editForm, setEditForm] = useState({
     asset_id: '',
@@ -433,24 +496,23 @@ export function TransactionsPage() {
           return;
         }
 
-        const toAdd: Array<Omit<typeof transactions[0], 'id'>> = [];
-        const newAssetsToPersist: Asset[] = [];
-        const existingByTicker = new Map(assets.map((a) => [a.ticker.toUpperCase(), a]));
-        const brokersByName = new Map<string, Broker>(brokers.map((b) => [b.name.toLowerCase(), b]));
-
-        // Deduplicate against already stored transactions
-        const existingTxFingerprints = new Map<string, number>();
-        for (const t of transactions) {
-          const fp = `${t.date}|${t.asset_id}|${t.type}|${t.quantity}|${t.price.toFixed(4)}`;
-          existingTxFingerprints.set(fp, (existingTxFingerprints.get(fp) || 0) + 1);
+        // Build normalized existing asset index (prevents duplicate assets across tickers, F suffix, and Tesouro names)
+        const existingByKey = new Map<string, Asset>();
+        for (const a of assets) {
+          const up = a.ticker.trim().toUpperCase();
+          existingByKey.set(up, a);
+          if (/^[A-Z]{4}\d{1,2}F$/.test(up)) existingByKey.set(up.slice(0, -1), a);
+          if (a.name) existingByKey.set(normalizeKey(a.name), a);
+          if (a.tesouroTitle) existingByKey.set(normalizeKey(a.tesouroTitle), a);
         }
+
+        const matchedExistingIds = new Set<string>();
+        const staged: StagedImportRow[] = [];
 
         let skippedFutures = 0;
         let adjustedFutures = 0;
         let skippedNonTrades = 0;
         let skippedCancelled = 0;
-        let skippedDuplicates = 0;
-        let createdBrokersCount = 0;
 
         for (const row of rows) {
           const rawProductVal = pickCol(row, [
@@ -489,7 +551,16 @@ export function TransactionsPage() {
 
           // Check movement type (supports B3 Negociação, B3 Movimentação & broker order/Tesouro Direto exports)
           const rawMov = String(
-            pickCol(row, ['Tipo de Movimentação', 'Tipo de Movimentacao', 'Movimentação', 'Movimentacao', 'Tipo', 'Operação', 'Operacao', 'type']) || ''
+            pickCol(row, [
+              'Tipo de Movimentação',
+              'Tipo de Movimentacao',
+              'Movimentação',
+              'Movimentacao',
+              'Tipo',
+              'Operação',
+              'Operacao',
+              'type',
+            ]) || ''
           ).trim();
           const movNorm = normalizeKey(rawMov);
           const rawEntradaSaida = normalizeKey(
@@ -531,35 +602,7 @@ export function TransactionsPage() {
             (!movNorm && rawEntradaSaida.includes('debit'));
           const txType: 'buy' | 'sell' = isSell ? 'sell' : 'buy';
 
-          const txDate = parseB3Date(
-            pickCol(row, [
-              'Data do Negócio',
-              'Data do Negocio',
-              'Data da operação',
-              'Data da Operação',
-              'Data da operacao',
-              'Data Operação',
-              'Data Operacao',
-              'Data de Execução',
-              'Data de Execucao',
-              'Data Execução',
-              'Data Execucao',
-              'Data Pregão',
-              'Data Pregao',
-              'Data do Pregão',
-              'Data do Pregao',
-              'Data da Solicitação',
-              'Data da Solicitacao',
-              'Data Solicitação',
-              'Data Solicitacao',
-              'Solicitação',
-              'Solicitacao',
-              'Data/Hora',
-              'Data e Hora',
-              'Data',
-              'date',
-            ])
-          );
+          const txDate = parseB3Date(pickDateValue(row));
           const qty = parseB3Number(pickCol(row, ['Quantidade', 'quantity', 'Qtd', 'Qtd.']));
           const rawUnitPrice = parseB3Number(
             pickCol(row, [
@@ -597,6 +640,10 @@ export function TransactionsPage() {
           const contractedRate = parseB3Number(
             pickCol(row, ['Taxa pactuada', 'Taxa Pactuada', 'Taxa Contratada']) ?? 0
           );
+          const rawOrderNum = String(
+            pickCol(row, ['Número da ordem', 'Numero da ordem', 'Ordem', 'Order ID', 'ID']) || ''
+          ).trim();
+          const externalId = rawOrderNum ? `order:${rawOrderNum}` : undefined;
 
           if (qty <= 0) continue;
 
@@ -620,96 +667,150 @@ export function TransactionsPage() {
 
           if (unitPrice <= 0) continue;
 
-          // Resolve / auto-create broker from B3 "Instituição" column
           const rawInst = String(pickCol(row, ['Instituição', 'Instituicao', 'Corretora', 'broker']) || '');
           const normBrokerName = normalizeBrokerName(rawInst);
-          let resolvedBrokerId = brokers[0]?.id || '';
-          if (normBrokerName) {
-            let foundBroker = brokersByName.get(normBrokerName.toLowerCase());
-            if (!foundBroker) {
-              foundBroker = await upsertBroker({ name: normBrokerName });
-              brokersByName.set(normBrokerName.toLowerCase(), foundBroker);
-              createdBrokersCount += 1;
+
+          // Check if asset already exists (never create duplicate Asset)
+          const existingAsset =
+            existingByKey.get(cleanTicker) ||
+            existingByKey.get(normalizeKey(parsedProduct.name)) ||
+            existingByKey.get(normalizeKey(rawProductStr));
+
+          const newAssetPayload: Asset | undefined = existingAsset
+            ? undefined
+            : {
+                id: uid('ast'),
+                ticker: cleanTicker,
+                name: parsedProduct.name,
+                type: isFuture ? 'Contrato Futuro' : parsedProduct.type,
+                category: parsedProduct.category,
+                sector: parsedProduct.sector,
+                isEmergencyReserve: parsedProduct.isEmergencyReserve,
+                currency: 'BRL',
+                currentPrice: parsedProduct.liveUnitPrice || unitPrice,
+                ...(parsedProduct.isFixedIncome
+                  ? {
+                      indexer: parsedProduct.indexer,
+                      indexerRate: contractedRate > 0 ? contractedRate : parsedProduct.indexerRate,
+                      issueDate: txDate,
+                      maturityDate: parsedProduct.maturityDate,
+                      taxExempt: parsedProduct.taxExempt,
+                      institution: parsedProduct.institution,
+                      tesouroTitle: parsedProduct.tesouroTitle,
+                    }
+                  : {}),
+              };
+
+          // Multi-layer duplicate detection against existing transactions
+          let duplicateStatus: StagedImportRow['duplicateStatus'] = 'new';
+          let matchedExistingTx: Transaction | undefined;
+
+          if (existingAsset) {
+            // Layer 1: Exact Order ID match
+            const byExternal = externalId
+              ? transactions.find(
+                  (t) => !matchedExistingIds.has(t.id) && t.externalId && t.externalId === externalId
+                )
+              : undefined;
+
+            // Layer 2: Exact date + asset + type + qty + price match
+            const byExact =
+              byExternal ||
+              transactions.find(
+                (t) =>
+                  !matchedExistingIds.has(t.id) &&
+                  t.asset_id === existingAsset.id &&
+                  t.type === txType &&
+                  t.date === txDate &&
+                  Math.abs(t.quantity - qty) < 0.0005 &&
+                  Math.abs(t.price - unitPrice) <= Math.max(0.02, unitPrice * 0.005)
+              );
+
+            if (byExact) {
+              matchedExistingIds.add(byExact.id);
+              matchedExistingTx = byExact;
+              duplicateStatus = byExact.date !== txDate ? 'date_mismatch_duplicate' : 'exact_duplicate';
+            } else {
+              // Layer 3: Same asset + type + qty + price within ±2 days (catches previous wrong-date imports!)
+              const byNearDate = transactions.find(
+                (t) =>
+                  !matchedExistingIds.has(t.id) &&
+                  t.asset_id === existingAsset.id &&
+                  t.type === txType &&
+                  Math.abs(t.quantity - qty) < 0.0005 &&
+                  Math.abs(t.price - unitPrice) <= Math.max(0.02, unitPrice * 0.005) &&
+                  absDaysDiffISO(t.date, txDate) <= 2
+              );
+              if (byNearDate) {
+                matchedExistingIds.add(byNearDate.id);
+                matchedExistingTx = byNearDate;
+                duplicateStatus = 'date_mismatch_duplicate';
+              }
             }
-            resolvedBrokerId = foundBroker.id;
           }
 
-          // Resolve or stage new asset (with full Tesouro Direto / Fixed Income metadata!)
-          let asset = existingByTicker.get(cleanTicker);
-          if (!asset) {
-            asset = {
-              id: uid('ast'),
-              ticker: cleanTicker,
-              name: parsedProduct.name,
-              type: isFuture ? 'Contrato Futuro' : parsedProduct.type,
-              category: parsedProduct.category,
-              sector: parsedProduct.sector,
-              isEmergencyReserve: parsedProduct.isEmergencyReserve,
-              currency: 'BRL',
-              currentPrice: parsedProduct.liveUnitPrice || unitPrice,
-              ...(parsedProduct.isFixedIncome
-                ? {
-                    indexer: parsedProduct.indexer,
-                    indexerRate: contractedRate > 0 ? contractedRate : parsedProduct.indexerRate,
-                    issueDate: txDate,
-                    maturityDate: parsedProduct.maturityDate,
-                    taxExempt: parsedProduct.taxExempt,
-                    institution: parsedProduct.institution,
-                    tesouroTitle: parsedProduct.tesouroTitle,
-                  }
-                : {}),
-            };
-            existingByTicker.set(cleanTicker, asset);
-            newAssetsToPersist.push(asset);
+          // Also check intra-file duplicate orderId
+          if (
+            duplicateStatus === 'new' &&
+            externalId &&
+            staged.some((s) => s.externalId && s.externalId === externalId)
+          ) {
+            duplicateStatus = 'exact_duplicate';
           }
 
-          const fp = `${txDate}|${asset.id}|${txType}|${qty}|${unitPrice.toFixed(4)}`;
-          const existingCount = existingTxFingerprints.get(fp) || 0;
-          if (existingCount > 0) {
-            existingTxFingerprints.set(fp, existingCount - 1);
-            skippedDuplicates += 1;
-            continue;
-          }
+          const defaultAction: StagedImportRow['action'] =
+            duplicateStatus === 'exact_duplicate'
+              ? 'skip'
+              : duplicateStatus === 'date_mismatch_duplicate'
+              ? 'update_date'
+              : 'import';
 
-          toAdd.push({
-            asset_id: asset.id,
-            broker_id: resolvedBrokerId,
+          staged.push({
+            rowId: uid('imp'),
+            ticker: existingAsset ? existingAsset.ticker : cleanTicker,
+            assetName: existingAsset ? existingAsset.name : parsedProduct.name,
+            category: existingAsset ? existingAsset.category : parsedProduct.category,
+            assetAlreadyExists: Boolean(existingAsset),
+            existingAssetId: existingAsset?.id,
+            newAssetPayload,
+            brokerName: normBrokerName,
             type: txType,
             date: txDate,
             quantity: qty,
-            price: unitPrice,
+            unitPrice,
             costs: cst,
+            currency: existingAsset?.currency || 'BRL',
+            externalId,
+            duplicateStatus,
+            matchedExistingTx,
+            action: defaultAction,
           });
         }
 
-        if (newAssetsToPersist.length > 0) {
-          await bulkUpsertAssets(newAssetsToPersist);
-        }
-
-        if (toAdd.length > 0) {
-          await bulkAddTransactions(toAdd);
-          await updateSettings({ lastTransactionsImport: new Date().toISOString() });
-          const importedTickers = Array.from(existingByTicker.keys());
-          refreshQuotes(importedTickers);
-
-          const extras: string[] = [];
-          if (skippedFutures > 0) extras.push(`${skippedFutures} futuro(s) WIN/WDO ignorado(s)`);
-          if (adjustedFutures > 0) extras.push(`${adjustedFutures} futuro(s) convertido(s) p/ R$`);
-          if (skippedNonTrades > 0) extras.push(`${skippedNonTrades} provento(s) ignorado(s) — importe na aba Dividendos`);
-          if (skippedCancelled > 0) extras.push(`${skippedCancelled} ordem(ns) cancelada(s) ignorada(s)`);
-          if (createdBrokersCount > 0) extras.push(`${createdBrokersCount} corretora(s) vinculada(s)`);
-          if (skippedDuplicates > 0) extras.push(`${skippedDuplicates} duplicada(s) evitada(s)`);
-
-          notify(
-            `${toAdd.length} transações importadas!${extras.length ? ` (${extras.join(' · ')})` : ''}`,
-            'success'
-          );
-        } else if (skippedDuplicates > 0) {
-          notify(`Todas as ${skippedDuplicates} transações deste arquivo já estavam importadas.`, 'info');
+        if (staged.length > 0) {
+          setStagedImportRows(staged);
+          setImportPreviewMeta({
+            fileName: file.name,
+            skippedFutures,
+            adjustedFutures,
+            skippedNonTrades,
+            skippedCancelled,
+          });
         } else if (skippedNonTrades > 0) {
-          notify(`Este arquivo contém apenas ${skippedNonTrades} evento(s) de proventos. Importe-o na aba Dividendos!`, 'info');
+          notify(
+            `Este arquivo contém apenas ${skippedNonTrades} evento(s) de proventos. Importe-o na aba Dividendos!`,
+            'info'
+          );
+        } else if (skippedCancelled > 0) {
+          notify(
+            `Todas as ${skippedCancelled} ordens deste arquivo estavam canceladas, rejeitadas ou ainda abertas.`,
+            'info'
+          );
         } else {
-          notify('Nenhuma linha válida encontrada (suporta planilhas B3 de Negociação e Movimentação/Tesouro Direto).', 'error');
+          notify(
+            'Nenhuma linha válida encontrada (suporta planilhas B3, Relatório de Ordens, Tesouro Direto e Binance).',
+            'error'
+          );
         }
       } finally {
         setImporting(false);
@@ -733,6 +834,102 @@ export function TransactionsPage() {
       await processRows(rows);
     }
     e.target.value = '';
+  };
+
+  const handleConfirmStagedImport = async () => {
+    const actionable = stagedImportRows.filter((r) => r.action !== 'skip');
+    if (actionable.length === 0) {
+      setImportPreviewMeta(null);
+      setStagedImportRows([]);
+      return;
+    }
+
+    setSavingPreview(true);
+    try {
+      const brokersByName = new Map<string, Broker>(brokers.map((b) => [b.name.toLowerCase(), b]));
+      const stagedNewAssetsByTicker = new Map<string, Asset>();
+      const newAssetsToPersist: Asset[] = [];
+      const txsToAdd: Array<Omit<Transaction, 'id'>> = [];
+      let updatedDatesCount = 0;
+      let createdBrokersCount = 0;
+      const importedTickers = new Set<string>();
+
+      for (const row of actionable) {
+        if (row.action === 'update_date' && row.matchedExistingTx) {
+          await upsertTransaction({
+            ...row.matchedExistingTx,
+            id: row.matchedExistingTx.id,
+            date: row.date,
+            ...(row.externalId ? { externalId: row.externalId } : {}),
+          });
+          updatedDatesCount += 1;
+          continue;
+        }
+
+        // Resolve broker
+        let resolvedBrokerId = brokers[0]?.id || '';
+        if (row.brokerName) {
+          let foundBroker = brokersByName.get(row.brokerName.toLowerCase());
+          if (!foundBroker) {
+            foundBroker = await upsertBroker({ name: row.brokerName });
+            brokersByName.set(row.brokerName.toLowerCase(), foundBroker);
+            createdBrokersCount += 1;
+          }
+          resolvedBrokerId = foundBroker.id;
+        }
+
+        // Resolve existing asset or deduplicate newly staged asset
+        let assetIdToUse = row.existingAssetId;
+        if (!assetIdToUse) {
+          let created = stagedNewAssetsByTicker.get(row.ticker.toUpperCase());
+          if (!created && row.newAssetPayload) {
+            created = row.newAssetPayload;
+            stagedNewAssetsByTicker.set(row.ticker.toUpperCase(), created);
+            newAssetsToPersist.push(created);
+          }
+          assetIdToUse = created?.id;
+        }
+        if (!assetIdToUse) continue;
+
+        importedTickers.add(row.ticker);
+        txsToAdd.push({
+          asset_id: assetIdToUse,
+          broker_id: resolvedBrokerId,
+          type: row.type,
+          date: row.date,
+          quantity: row.quantity,
+          price: row.unitPrice,
+          costs: row.costs,
+          ...(row.externalId ? { externalId: row.externalId } : {}),
+        });
+      }
+
+      if (newAssetsToPersist.length > 0) {
+        await bulkUpsertAssets(newAssetsToPersist);
+      }
+      if (txsToAdd.length > 0) {
+        await bulkAddTransactions(txsToAdd);
+      }
+      if (txsToAdd.length > 0 || updatedDatesCount > 0) {
+        await updateSettings({ lastTransactionsImport: new Date().toISOString() });
+        if (importedTickers.size > 0) refreshQuotes(Array.from(importedTickers));
+      }
+
+      const parts: string[] = [];
+      if (txsToAdd.length > 0) parts.push(`${txsToAdd.length} transação(ões) importada(s)`);
+      if (updatedDatesCount > 0) parts.push(`${updatedDatesCount} data(s) corrigida(s) sem duplicar`);
+      if (newAssetsToPersist.length > 0) parts.push(`${newAssetsToPersist.length} novo(s) ativo(s)`);
+      if (createdBrokersCount > 0) parts.push(`${createdBrokersCount} corretora(s)`);
+
+      const skippedCount = stagedImportRows.filter((r) => r.action === 'skip').length;
+      if (skippedCount > 0) parts.push(`${skippedCount} duplicada(s) ignorada(s)`);
+
+      notify(parts.join(' · ') || 'Importação concluída!', 'success');
+      setImportPreviewMeta(null);
+      setStagedImportRows([]);
+    } finally {
+      setSavingPreview(false);
+    }
   };
 
   const filteredTxs = useMemo(() => {
@@ -1243,6 +1440,20 @@ export function TransactionsPage() {
 
       <BinanceSyncModal open={showBinanceModal} onClose={() => setShowBinanceModal(false)} />
       <TradeScreenshotImportModal open={showScreenshotModal} onClose={() => setShowScreenshotModal(false)} />
+      <SpreadsheetImportPreviewModal
+        open={Boolean(importPreviewMeta)}
+        meta={importPreviewMeta}
+        rows={stagedImportRows}
+        saving={savingPreview}
+        onUpdateRow={(rowId, patch) =>
+          setStagedImportRows((prev) => prev.map((r) => (r.rowId === rowId ? { ...r, ...patch } : r)))
+        }
+        onConfirm={handleConfirmStagedImport}
+        onClose={() => {
+          setImportPreviewMeta(null);
+          setStagedImportRows([]);
+        }}
+      />
     </div>
   );
 }
