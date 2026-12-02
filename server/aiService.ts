@@ -1306,12 +1306,41 @@ function resolveMimeType(fileName: string, rawMime: string): string {
   return 'image/png';
 }
 
+const PT_MONTHS: Record<string, string> = {
+  janeiro: '01', jan: '01',
+  fevereiro: '02', fev: '02',
+  marco: '03', mar: '03',
+  abril: '04', abr: '04',
+  maio: '05', mai: '05',
+  junho: '06', jun: '06',
+  julho: '07', jul: '07',
+  agosto: '08', ago: '08',
+  setembro: '09', set: '09',
+  outubro: '10', out: '10',
+  novembro: '11', nov: '11',
+  dezembro: '12', dez: '12',
+};
+
 function normalizeIsoDate(raw: string): string {
   const s = String(raw || '').trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-  const br = s.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
-  if (br) return `${br[3]}-${br[2]}-${br[1]}`;
-  return new Date().toISOString().slice(0, 10);
+  const isoMatch = s.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (isoMatch) {
+    return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
+  }
+  const brMatch = s.match(/(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})/);
+  if (brMatch) {
+    return `${brMatch[3]}-${brMatch[2].padStart(2, '0')}-${brMatch[1].padStart(2, '0')}`;
+  }
+  const norm = s
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  const ptMatch = norm.match(/(\d{1,2})\s+de\s+([a-z]+)\s+de\s+(\d{4})/);
+  if (ptMatch && PT_MONTHS[ptMatch[2]]) {
+    return `${ptMatch[3]}-${PT_MONTHS[ptMatch[2]]}-${ptMatch[1].padStart(2, '0')}`;
+  }
+  const brNow = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  return brNow.toISOString().slice(0, 10);
 }
 
 function inferCategoryFromTicker(

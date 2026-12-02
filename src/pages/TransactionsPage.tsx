@@ -1,8 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
 import Papa from 'papaparse';
-import { Plus, Trash2, Upload, RotateCcw, Search, Loader2, Coins, Camera } from 'lucide-react';
-import { Asset, AssetCategory, Broker } from '../types';
+import { Plus, Trash2, Upload, RotateCcw, Search, Loader2, Coins, Camera, Pencil, X, Check } from 'lucide-react';
+import { Asset, AssetCategory, Broker, Transaction } from '../types';
 import { usePortfolio } from '../contexts/PortfolioContext';
 import { useQuotes } from '../contexts/QuotesContext';
 import { useUI } from '../contexts/UIContext';
@@ -42,15 +42,33 @@ function parseB3Number(val: unknown): number {
 }
 
 function parseB3Date(val: unknown): string {
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    const y = val.getFullYear();
+    const m = String(val.getMonth() + 1).padStart(2, '0');
+    const d = String(val.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
   if (typeof val === 'number' && val > 20000) {
-    // Excel serial date
+    // Excel serial date (integer day part represents calendar date independent of timezone)
     const utcDays = Math.floor(val - 25569);
     return new Date(utcDays * 86_400_000).toISOString().slice(0, 10);
   }
-  const str = String(val || todayISO()).trim();
-  const brMatch = str.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
-  if (brMatch) return `${brMatch[3]}-${brMatch[2]}-${brMatch[1]}`;
-  return str.slice(0, 10);
+  const str = String(val ?? '').trim();
+  if (!str) return todayISO();
+
+  const brFull = str.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})/);
+  if (brFull) {
+    return `${brFull[3]}-${brFull[2].padStart(2, '0')}-${brFull[1].padStart(2, '0')}`;
+  }
+  const brShort = str.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2})(?:\s|$)/);
+  if (brShort) {
+    return `20${brShort[3]}-${brShort[2].padStart(2, '0')}-${brShort[1].padStart(2, '0')}`;
+  }
+  const iso = str.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (iso) {
+    return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
+  }
+  return todayISO();
 }
 
 function normalizeBrokerName(raw: string): string {
@@ -234,6 +252,16 @@ export function TransactionsPage() {
   const [importing, setImporting] = useState(false);
   const [showBinanceModal, setShowBinanceModal] = useState(false);
   const [showScreenshotModal, setShowScreenshotModal] = useState(false);
+  const [editingTx, setEditingTx] = useState<Transaction | null>(null);
+  const [editForm, setEditForm] = useState({
+    asset_id: '',
+    broker_id: '',
+    type: 'buy' as 'buy' | 'sell',
+    date: todayISO(),
+    quantity: '',
+    price: '',
+    costs: '0',
+  });
 
   const [filterSearch, setFilterSearch] = useState('');
   const [filterType, setFilterType] = useState<'all' | 'buy' | 'sell'>('all');
@@ -242,6 +270,45 @@ export function TransactionsPage() {
   const assetMap = useMemo(() => new Map(assets.map((a) => [a.id, a])), [assets]);
   const brokerMap = useMemo(() => new Map(brokers.map((b) => [b.id, b])), [brokers]);
   const positionMap = useMemo(() => new Map(positions.map((p) => [p.asset.id, p])), [positions]);
+
+  const openEditModal = (tx: Transaction) => {
+    setEditingTx(tx);
+    setEditForm({
+      asset_id: tx.asset_id,
+      broker_id: tx.broker_id || '',
+      type: tx.type,
+      date: tx.date || todayISO(),
+      quantity: String(tx.quantity),
+      price: String(tx.price),
+      costs: String(tx.costs ?? 0),
+    });
+  };
+
+  const handleSaveEditTx = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingTx) return;
+    const qtyNum = Number(editForm.quantity);
+    const priceNum = Number(editForm.price);
+    const costsNum = Math.max(0, Number(editForm.costs) || 0);
+    if (!editForm.asset_id || !editForm.date || !(qtyNum > 0) || !(priceNum > 0)) {
+      notify('Preencha ativo, data, quantidade e preço unitário válidos.', 'error');
+      return;
+    }
+
+    await upsertTransaction({
+      ...editingTx,
+      id: editingTx.id,
+      asset_id: editForm.asset_id,
+      broker_id: editForm.broker_id,
+      type: editForm.type,
+      date: editForm.date,
+      quantity: qtyNum,
+      price: priceNum,
+      costs: costsNum,
+    });
+    setEditingTx(null);
+    notify('Transação atualizada com sucesso!', 'success');
+  };
 
   const handleAddTx = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -972,16 +1039,27 @@ export function TransactionsPage() {
                       )}
                     </td>
                     <td className="px-4 py-2.5 text-right">
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await deleteTransaction(tx.id);
-                          notify('Transação excluída.', 'info');
-                        }}
-                        className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(tx)}
+                          title="Editar transação"
+                          className="rounded p-1 text-slate-400 hover:bg-teal-50 hover:text-teal-700"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await deleteTransaction(tx.id);
+                            notify('Transação excluída.', 'info');
+                          }}
+                          title="Excluir transação"
+                          className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -990,6 +1068,159 @@ export function TransactionsPage() {
           </table>
         </div>
       </div>
+
+      {/* Edit Transaction Modal */}
+      {editingTx && (
+        <div
+          onClick={() => setEditingTx(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 bg-slate-900 px-5 py-3.5 text-white">
+              <div className="flex items-center gap-2">
+                <Pencil className="h-4 w-4 text-teal-400" />
+                <h3 className="text-sm font-bold">Editar Transação</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingTx(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEditTx} className="space-y-4 p-5">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="text-[11px] font-semibold text-slate-600">Ativo</label>
+                  <select
+                    value={editForm.asset_id}
+                    onChange={(e) => setEditForm((f) => ({ ...f, asset_id: e.target.value }))}
+                    required
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs font-semibold"
+                  >
+                    {assets.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.ticker} — {a.category}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-semibold text-slate-600">Corretora</label>
+                  <select
+                    value={editForm.broker_id}
+                    onChange={(e) => setEditForm((f) => ({ ...f, broker_id: e.target.value }))}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs"
+                  >
+                    <option value="">Sem corretora</option>
+                    {brokers.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-semibold text-slate-600">Operação</label>
+                  <select
+                    value={editForm.type}
+                    onChange={(e) => setEditForm((f) => ({ ...f, type: e.target.value as 'buy' | 'sell' }))}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs font-semibold"
+                  >
+                    <option value="buy">Compra</option>
+                    <option value="sell">Venda</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-semibold text-slate-600">Data da Operação</label>
+                  <input
+                    type="date"
+                    required
+                    value={editForm.date}
+                    onChange={(e) => setEditForm((f) => ({ ...f, date: e.target.value }))}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-2 font-mono-num text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-semibold text-slate-600">Quantidade</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    required
+                    value={editForm.quantity}
+                    onChange={(e) => setEditForm((f) => ({ ...f, quantity: e.target.value }))}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-2 font-mono-num text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-semibold text-slate-600">Preço Unitário</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    required
+                    value={editForm.price}
+                    onChange={(e) => setEditForm((f) => ({ ...f, price: e.target.value }))}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-2 font-mono-num text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-semibold text-slate-600">Custos / Taxas</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={editForm.costs}
+                    onChange={(e) => setEditForm((f) => ({ ...f, costs: e.target.value }))}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-2 font-mono-num text-xs"
+                  />
+                </div>
+
+                <div className="flex flex-col justify-end rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+                  <span className="text-[10px] font-semibold uppercase text-slate-500">Total Calculado</span>
+                  <span className="font-mono-num text-sm font-bold text-slate-900">
+                    {maskCurrency(
+                      (Number(editForm.quantity) || 0) * (Number(editForm.price) || 0) +
+                        (editForm.type === 'buy'
+                          ? Number(editForm.costs) || 0
+                          : -(Number(editForm.costs) || 0)),
+                      assetMap.get(editForm.asset_id)?.currency || 'BRL'
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 border-t border-slate-100 pt-3">
+                <button
+                  type="button"
+                  onClick={() => setEditingTx(null)}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-4 py-2 text-xs font-bold text-white hover:bg-teal-700"
+                >
+                  <Check className="h-3.5 w-3.5" /> Salvar Alterações
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       <BinanceSyncModal open={showBinanceModal} onClose={() => setShowBinanceModal(false)} />
       <TradeScreenshotImportModal open={showScreenshotModal} onClose={() => setShowScreenshotModal(false)} />

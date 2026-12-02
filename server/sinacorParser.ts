@@ -161,23 +161,54 @@ function detectBrokerFromNote(text: string): string {
 }
 
 function detectDateFromNote(text: string, fileName: string): string {
-  // 1. Look near "Data pregão" / "Data do pregão"
   const norm = normalizeText(text);
-  const pregaoMatch = norm.match(/DATA\s*(?:DO\s*)?PREGAO[\s:\n\r]*(\d{2})\/(\d{2})\/(\d{4})/);
-  if (pregaoMatch) {
-    return `${pregaoMatch[3]}-${pregaoMatch[2]}-${pregaoMatch[1]}`;
+
+  // 1. Direct match right after "Data pregão" / "Data do pregão" (allowing Nr. nota / Folha / numbers between header and value)
+  const pregaoDirect = norm.match(/DATA\s*(?:DO\s*)?PREGAO[\s:\n\r]*(\d{2})\/(\d{2})\/(20\d{2})/);
+  if (pregaoDirect) {
+    return `${pregaoDirect[3]}-${pregaoDirect[2]}-${pregaoDirect[1]}`;
   }
-  // 2. Check filename for YYYY-MM-DD (e.g. nota-renda-variavel_777190_2026-12-01_3773-NOR.pdf)
-  const fileIso = fileName.match(/(20\d{2})[-_](\d{2})[-_](\d{2})/);
+
+  // 1b. Table-header split format common in Itaú / Inter / XP SINACOR PDFs:
+  // "Nr. nota  Folha  Data pregão\n 12345  1  01/12/2026"
+  const pregaoIdx = norm.search(/DATA\s*(?:DO\s*)?PREGAO/);
+  if (pregaoIdx >= 0) {
+    const windowAfter = norm.slice(pregaoIdx, pregaoIdx + 180);
+    // Avoid grabbing a date labeled EMISSAO / LIQUIDO / VENCIMENTO inside the window
+    const dateMatches = Array.from(windowAfter.matchAll(/(\d{2})\/(\d{2})\/(20\d{2})/g));
+    for (const dm of dateMatches) {
+      const idx = dm.index ?? 0;
+      const before = windowAfter.slice(Math.max(0, idx - 30), idx);
+      if (/(EMISSAO|IMPRESS|GERAD|LIQUIDO\s+PARA|VENCIMENT)/.test(before)) continue;
+      return `${dm[3]}-${dm[2]}-${dm[1]}`;
+    }
+  }
+
+  // 2. Check filename for explicit YYYY-MM-DD (e.g. nota-renda-variavel_777190_2026-12-01_3773-NOR.pdf)
+  const fileIso = fileName.match(/(20\d{2})-(\d{2})-(\d{2})/);
   if (fileIso) {
     return `${fileIso[1]}-${fileIso[2]}-${fileIso[3]}`;
   }
-  // 3. First DD/MM/YYYY in header area
-  const firstBr = text.slice(0, 1500).match(/\b(\d{2})\/(\d{2})\/(20\d{2})\b/);
-  if (firstBr) {
-    return `${firstBr[3]}-${firstBr[2]}-${firstBr[1]}`;
+
+  // 3. Scan header area for DD/MM/YYYY while explicitly skipping emission/settlement/birth/maturity dates
+  const headerSlice = norm.slice(0, 2200);
+  const allHeaderDates = Array.from(headerSlice.matchAll(/\b(\d{2})\/(\d{2})\/(20\d{2})\b/g));
+  for (const dm of allHeaderDates) {
+    const idx = dm.index ?? 0;
+    const before = headerSlice.slice(Math.max(0, idx - 35), idx);
+    if (/(EMISSAO|IMPRESS|GERAD|LIQUIDO\s+PARA|VENCIMENT|ATUALIZ)/.test(before)) continue;
+    return `${dm[3]}-${dm[2]}-${dm[1]}`;
   }
-  return new Date().toISOString().slice(0, 10);
+
+  // Fallback to first date if all were filtered
+  if (allHeaderDates.length > 0) {
+    const dm = allHeaderDates[0];
+    return `${dm[3]}-${dm[2]}-${dm[1]}`;
+  }
+
+  const now = new Date();
+  const brNow = new Date(now.getTime() - 3 * 60 * 60 * 1000);
+  return brNow.toISOString().slice(0, 10);
 }
 
 function detectTotalFeesFromNote(text: string): number {
