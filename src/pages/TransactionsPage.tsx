@@ -381,6 +381,7 @@ export function TransactionsPage() {
         let skippedFutures = 0;
         let adjustedFutures = 0;
         let skippedNonTrades = 0;
+        let skippedCancelled = 0;
         let skippedDuplicates = 0;
         let createdBrokersCount = 0;
 
@@ -389,6 +390,10 @@ export function TransactionsPage() {
             'Código de Negociação',
             'Codigo de Negociacao',
             'Produto',
+            'Título',
+            'Titulo',
+            'Nome do Título',
+            'Nome do Titulo',
             'Ticker',
             'Ativo',
             'Codigo',
@@ -398,9 +403,23 @@ export function TransactionsPage() {
           const rawProductStr = String(rawProductVal).trim();
           if (!rawProductStr || rawProductStr === '-') continue;
 
-          // Check movement type (supports both B3 Negociação & B3 Movimentação)
+          // Skip cancelled/rejected orders from broker reports (e.g. Tesouro Direto "Situação")
+          const rawStatus = normalizeKey(
+            String(pickCol(row, ['Situação', 'Situacao', 'Status', 'status']) || '')
+          );
+          if (
+            rawStatus.includes('cancelad') ||
+            rawStatus.includes('rejeitad') ||
+            rawStatus.includes('expirad') ||
+            rawStatus.includes('estornad')
+          ) {
+            skippedCancelled += 1;
+            continue;
+          }
+
+          // Check movement type (supports B3 Negociação, B3 Movimentação & Tesouro Direto broker exports)
           const rawMov = String(
-            pickCol(row, ['Tipo de Movimentação', 'Tipo de Movimentacao', 'Movimentação', 'Movimentacao', 'Tipo', 'type']) || ''
+            pickCol(row, ['Tipo de Movimentação', 'Tipo de Movimentacao', 'Movimentação', 'Movimentacao', 'Tipo', 'Operação', 'Operacao', 'type']) || ''
           ).trim();
           const movNorm = normalizeKey(rawMov);
           const rawEntradaSaida = normalizeKey(
@@ -416,7 +435,8 @@ export function TransactionsPage() {
             movNorm.includes('reembolso') ||
             movNorm.includes('bonificacao') ||
             movNorm.includes('fracao') ||
-            movNorm.includes('direito de subscricao')
+            movNorm.includes('direito de subscricao') ||
+            movNorm.includes('cupom')
           ) {
             skippedNonTrades += 1;
             continue;
@@ -437,20 +457,60 @@ export function TransactionsPage() {
             movNorm === 'sell' ||
             movNorm.includes('resgate') ||
             movNorm.includes('retirada') ||
+            movNorm.includes('vencimento') ||
             (!movNorm && rawEntradaSaida.includes('debit'));
           const txType: 'buy' | 'sell' = isSell ? 'sell' : 'buy';
 
           const txDate = parseB3Date(
-            pickCol(row, ['Data do Negócio', 'Data do Negocio', 'Data', 'date'])
+            pickCol(row, [
+              'Data do Negócio',
+              'Data do Negocio',
+              'Data da operação',
+              'Data da Operação',
+              'Data da operacao',
+              'Data Operação',
+              'Data Operacao',
+              'Data',
+              'date',
+            ])
           );
-          const qty = parseB3Number(pickCol(row, ['Quantidade', 'quantity', 'Qtd']));
+          const qty = parseB3Number(pickCol(row, ['Quantidade', 'quantity', 'Qtd', 'Qtd.']));
           const rawUnitPrice = parseB3Number(
-            pickCol(row, ['Preço unitário', 'Preco unitario', 'Preço Unitário', 'Preço', 'Preco', 'price'])
+            pickCol(row, [
+              'Preço unitário',
+              'Preco unitario',
+              'Preço Unitário',
+              'Valor unitário',
+              'Valor Unitário',
+              'Valor unitario',
+              'PU',
+              'Preço',
+              'Preco',
+              'price',
+            ])
           );
           const rawTotalValue = parseB3Number(
-            pickCol(row, ['Valor da Operação', 'Valor da Operacao', 'Valor', 'valor', 'Total', 'total'])
+            pickCol(row, [
+              'Valor da Operação',
+              'Valor da Operacao',
+              'Valor operação',
+              'Valor Operação',
+              'Valor operacao',
+              'Valor Líquido',
+              'Valor Liquido',
+              'Valor Bruto',
+              'Valor',
+              'valor',
+              'Total',
+              'total',
+            ])
           );
-          const cst = parseB3Number(pickCol(row, ['Custos', 'costs', 'Taxas']) ?? 0);
+          const cst = parseB3Number(
+            pickCol(row, ['Custos', 'costs', 'Taxas', 'Taxa CBLC', 'Taxa B3', 'Taxa']) ?? 0
+          );
+          const contractedRate = parseB3Number(
+            pickCol(row, ['Taxa pactuada', 'Taxa Pactuada', 'Taxa Contratada']) ?? 0
+          );
 
           if (qty <= 0) continue;
 
@@ -504,7 +564,7 @@ export function TransactionsPage() {
               ...(parsedProduct.isFixedIncome
                 ? {
                     indexer: parsedProduct.indexer,
-                    indexerRate: parsedProduct.indexerRate,
+                    indexerRate: contractedRate > 0 ? contractedRate : parsedProduct.indexerRate,
                     issueDate: txDate,
                     maturityDate: parsedProduct.maturityDate,
                     taxExempt: parsedProduct.taxExempt,
@@ -550,6 +610,7 @@ export function TransactionsPage() {
           if (skippedFutures > 0) extras.push(`${skippedFutures} futuro(s) WIN/WDO ignorado(s)`);
           if (adjustedFutures > 0) extras.push(`${adjustedFutures} futuro(s) convertido(s) p/ R$`);
           if (skippedNonTrades > 0) extras.push(`${skippedNonTrades} provento(s) ignorado(s) — importe na aba Dividendos`);
+          if (skippedCancelled > 0) extras.push(`${skippedCancelled} ordem(ns) cancelada(s) ignorada(s)`);
           if (createdBrokersCount > 0) extras.push(`${createdBrokersCount} corretora(s) vinculada(s)`);
           if (skippedDuplicates > 0) extras.push(`${skippedDuplicates} duplicada(s) evitada(s)`);
 
