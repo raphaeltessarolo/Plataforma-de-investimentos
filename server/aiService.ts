@@ -2,12 +2,20 @@ import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 import type { Response } from 'express';
 import { fetchSingleQuote } from './marketService.js';
 import { getOrIngestCompanyBundle, queryScreener } from './statementsService.js';
+import { parseSinacorNotaCorretagemText } from './sinacorParser.js';
 
-const PRIMARY_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash';
-const FALLBACK_MODEL = 'gemini-3.8-flash';
-const STATIC_FALLBACK_MODELS = ['gemini-3.8-flash', 'gemini-3.0-flash', 'gemini-2.5-flash', 'gemini-2.5-pro'];
+const PRIMARY_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+const FALLBACK_MODEL = 'gemini-2.5-flash';
+const STATIC_FALLBACK_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-flash-latest',
+  'gemini-2.5-pro',
+];
 
 let cachedWorkingModel: string | null = null;
+const unavailableModels = new Set<string>();
 let discoveredModelsCache: { models: string[]; ts: number } | null = null;
 const DISCOVERY_TTL_MS = 30 * 60 * 1000;
 
@@ -37,18 +45,23 @@ function scoreDiscoveredGeminiModel(modelId: string): number {
   const verMatch = id.match(/gemini-(\d+)(?:\.(\d+))?/);
   const major = verMatch ? Number(verMatch[1]) : 0;
   const minor = verMatch && verMatch[2] ? Number(verMatch[2]) : 0;
-  let score = major * 100 + minor * 10;
-  if (id.includes('flash') && !id.includes('lite')) score += 25;
-  else if (id.includes('pro')) score += 15;
-  else if (id.includes('flash-lite') || id.includes('lite')) score += 10;
-  if (id.includes('preview') || id.includes('exp')) score -= 4;
-  if (id.includes('latest')) score += 5;
+
+  // Strongly prefer Free-Tier-friendly Flash & Flash-Lite models over paid-only Pro / experimental codenames
+  let score = 0;
+  if (id.includes('flash-lite')) score += 520;
+  else if (id.includes('flash')) score += 550;
+  else if (id.includes('pro')) score += 200;
+  else score += 100; // codename / experimental models (e.g. gemini-4-neon often have limit: 0 on Free Tier)
+
+  score += major * 20 + minor * 2;
+  if (id.includes('latest')) score += 15;
+  if (id.includes('preview') || id.includes('exp')) score -= 12;
   return score;
 }
 
 async function discoverAvailableGeminiModels(ai: GoogleGenAI): Promise<string[]> {
   if (discoveredModelsCache && Date.now() - discoveredModelsCache.ts < DISCOVERY_TTL_MS) {
-    return discoveredModelsCache.models;
+    return discoveredModelsCache.models.filter((m) => !unavailableModels.has(m));
   }
   try {
     const pager = await ai.models.list({ config: { pageSize: 100 } });
@@ -73,7 +86,7 @@ async function discoverAvailableGeminiModels(ai: GoogleGenAI): Promise<string[]>
       (a, b) => scoreDiscoveredGeminiModel(b) - scoreDiscoveredGeminiModel(a)
     );
     discoveredModelsCache = { models: sorted, ts: Date.now() };
-    return sorted;
+    return sorted.filter((m) => !unavailableModels.has(m));
   } catch {
     return [];
   }
@@ -82,8 +95,8 @@ async function discoverAvailableGeminiModels(ai: GoogleGenAI): Promise<string[]>
 function getInitialCandidateModels(): string[] {
   return Array.from(
     new Set(
-      [cachedWorkingModel, PRIMARY_MODEL, ...STATIC_FALLBACK_MODELS].filter(
-        (m): m is string => Boolean(m && m.trim())
+      [cachedWorkingModel, ...STATIC_FALLBACK_MODELS, PRIMARY_MODEL].filter(
+        (m): m is string => Boolean(m && m.trim() && !unavailableModels.has(m))
       )
     )
   );
@@ -101,7 +114,7 @@ async function generateWithFallback(params: {
   const tried = new Set<string>();
   const tryModels = async (models: string[]) => {
     for (const model of models) {
-      if (tried.has(model)) continue;
+      if (tried.has(model) || unavailableModels.has(model)) continue;
       tried.add(model);
 
       const attemptConfigs: any[] = [];
@@ -130,8 +143,11 @@ async function generateWithFallback(params: {
           }
         } catch (err: any) {
           const msg = extractReadableAiError(err);
-          // If model itself is not found (404), don't waste a second config retry on it
-          if (/not found|no longer available|404/i.test(msg)) break;
+          if (/not found|no longer available|404|limit:\s*0/i.test(msg)) {
+            unavailableModels.add(model);
+            break;
+          }
+          if (/quota|429|rate.?limit/i.test(msg)) break;
         }
       }
     }
@@ -143,7 +159,7 @@ async function generateWithFallback(params: {
 
   const discovered = await discoverAvailableGeminiModels(ai);
   if (discovered.length > 0) {
-    return tryModels(discovered.slice(0, 4));
+    return tryModels(discovered.slice(0, 8));
   }
   return null;
 }
@@ -1336,11 +1352,6 @@ export async function extractTradesFromMedia(
   modelUsed: string;
 }> {
   const ai = getClient();
-  if (!ai) {
-    throw new Error(
-      'Chave GEMINI_API_KEY não configurada no servidor. Configure a variável GEMINI_API_KEY no Render para ler prints e notas com IA.'
-    );
-  }
 
   const knownMap = new Map<string, string>();
   for (const a of knownAssets) {
@@ -1415,16 +1426,73 @@ Extraia TODAS as operações de compra ou venda visíveis na imagem/PDF em JSON 
   const perFileResults = await Promise.all(
     files.map(async (file, fileIndex) => {
       const mimeType = resolveMimeType(file.originalname, file.mimetype);
+
+      // Fast deterministic path for B3 / SINACOR PDF Brokerage Notes (0 AI tokens, works even without Gemini quota!)
+      let extractedPdfText = '';
+      if (mimeType === 'application/pdf') {
+        try {
+          const pdfMod: any = await import('pdf-parse/lib/pdf-parse.js');
+          const parser = pdfMod.default || pdfMod;
+          const pdfRes = await parser(file.buffer);
+          extractedPdfText = String(pdfRes?.text || '').trim();
+        } catch {
+          extractedPdfText = '';
+        }
+
+        if (extractedPdfText.length > 40) {
+          const sinacor = parseSinacorNotaCorretagemText(
+            extractedPdfText,
+            file.originalname,
+            fileIndex,
+            knownAssets
+          );
+          if (sinacor.trades.length > 0) {
+            lastModelUsed = 'sinacor-pdf-parser (local)';
+            return {
+              summary: {
+                fileName: file.originalname,
+                brokerDetected: sinacor.brokerDetected,
+                tradeCount: sinacor.trades.length,
+                notes: 'Nota de Corretagem B3/SINACOR lida localmente com precisão exata.',
+              },
+              trades: sinacor.trades,
+            };
+          }
+        }
+      }
+
+      if (!ai) {
+        return {
+          summary: {
+            fileName: file.originalname,
+            brokerDetected: '',
+            tradeCount: 0,
+            notes: '',
+            error:
+              'Chave GEMINI_API_KEY não configurada no servidor (necessária para imagens/prints; PDFs SINACOR padrão funcionam localmente).',
+          },
+          trades: [] as ExtractedMediaTrade[],
+        };
+      }
+
       const base64 = file.buffer.toString('base64');
-      const prompt = `Analise este arquivo ("${file.originalname}") e extraia todas as negociações/ordens de ativos em JSON com os campos { brokerDetected, notes, trades: [{ ticker, productName, type, date, time, quantity, unitPrice, totalValue, fees, currency, category, status, needsTickerReview, confidence, observation }] }.\n${knownHint}`;
+      const useTextPromptForPdf = mimeType === 'application/pdf' && extractedPdfText.length > 100;
+      const prompt = useTextPromptForPdf
+        ? `Analise o texto extraído desta nota/documento PDF ("${file.originalname}") e extraia todas as negociações/ordens de ativos em JSON com os campos { brokerDetected, notes, trades: [{ ticker, productName, type, date, time, quantity, unitPrice, totalValue, fees, currency, category, status, needsTickerReview, confidence, observation }] }.\n${knownHint}\n\nTEXTO DO PDF:\n${extractedPdfText.slice(0, 18000)}`
+        : `Analise este arquivo ("${file.originalname}") e extraia todas as negociações/ordens de ativos em JSON com os campos { brokerDetected, notes, trades: [{ ticker, productName, type, date, time, quantity, unitPrice, totalValue, fees, currency, category, status, needsTickerReview, confidence, observation }] }.\n${knownHint}`;
+
+      const parts: any[] = useTextPromptForPdf
+        ? [{ text: prompt }]
+        : [{ inlineData: { mimeType, data: base64 } }, { text: prompt }];
 
       let parsed: any = null;
       let lastErr = '';
+      let hadQuotaError = false;
       const tried = new Set<string>();
 
       const runOnModels = async (models: string[]) => {
         for (const model of models) {
-          if (tried.has(model)) continue;
+          if (tried.has(model) || unavailableModels.has(model)) continue;
           tried.add(model);
 
           const configs = [
@@ -1443,15 +1511,7 @@ Extraia TODAS as operações de compra ou venda visíveis na imagem/PDF em JSON 
             try {
               const response = await ai.models.generateContent({
                 model,
-                contents: [
-                  {
-                    role: 'user',
-                    parts: [
-                      { inlineData: { mimeType, data: base64 } },
-                      { text: prompt },
-                    ],
-                  },
-                ],
+                contents: [{ role: 'user', parts }],
                 config,
               });
 
@@ -1464,8 +1524,21 @@ Extraia TODAS as operações de compra ou venda visíveis na imagem/PDF em JSON 
             } catch (err: any) {
               const readable = extractReadableAiError(err);
               lastErr = `[${model}] ${readable}`;
-              // If model doesn't exist or auth/quota failed, don't retry same model with different config
-              if (/not found|no longer available|404|api key|permission|401|403|quota|429/i.test(readable)) {
+              if (/not found|no longer available|404/i.test(readable)) {
+                unavailableModels.add(model);
+                break;
+              }
+              if (/limit:\s*0/i.test(readable)) {
+                // Model not enabled on Free Tier — permanently skip it and keep trying Flash/Lite models
+                unavailableModels.add(model);
+                hadQuotaError = true;
+                break;
+              }
+              if (/quota|429|rate.?limit/i.test(readable)) {
+                hadQuotaError = true;
+                break;
+              }
+              if (/api key|permission|401|403/i.test(readable)) {
                 break;
               }
             }
@@ -1478,18 +1551,22 @@ Extraia TODAS as operações de compra ou venda visíveis na imagem/PDF em JSON 
       if (!okFirst) {
         const discovered = await discoverAvailableGeminiModels(ai);
         if (discovered.length > 0) {
-          await runOnModels(discovered.slice(0, 5));
+          await runOnModels(discovered.slice(0, 12));
         }
       }
 
       if (!parsed) {
+        const triedList = Array.from(tried).slice(0, 6).join(', ');
+        const friendlyErr = hadQuotaError
+          ? `Cota gratuita da sua chave Gemini API atingida ou sem limite nos modelos testados (${triedList}). Aguarde alguns minutos, habilite faturamento/cota no Google AI Studio (ai.dev/rate-limit) ou envie uma Nota de Corretagem em PDF padrão B3/SINACOR (que é lida localmente sem gastar cota de IA).`
+          : lastErr || 'Não foi possível ler o arquivo com Gemini Vision.';
         return {
           summary: {
             fileName: file.originalname,
             brokerDetected: '',
             tradeCount: 0,
             notes: '',
-            error: lastErr || 'Não foi possível ler o arquivo com Gemini Vision.',
+            error: friendlyErr,
           },
           trades: [] as ExtractedMediaTrade[],
         };
