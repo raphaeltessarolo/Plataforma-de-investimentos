@@ -1117,3 +1117,346 @@ Você pode me pedir em linguagem natural:
   sendSSE(res, 'done', { modelUsed: 'tool-assisted-fallback' });
   res.end();
 }
+
+// 8. Multimodal Trade Extraction from Screenshots / Brokerage Notes (/api/ai/extract-trades-from-media)
+export interface ExtractedMediaTrade {
+  sourceFile: string;
+  sourceFileIndex: number;
+  ticker: string;
+  productName: string;
+  type: 'buy' | 'sell';
+  date: string;
+  time: string;
+  quantity: number;
+  unitPrice: number;
+  totalValue: number;
+  fees: number;
+  currency: 'BRL' | 'USD';
+  category: 'Ações' | 'FIIs' | 'Exterior' | 'Renda Fixa' | 'Reserva de Emergência' | 'Cripto';
+  broker: string;
+  status: string;
+  needsTickerReview: boolean;
+  confidence: 'high' | 'medium' | 'low';
+  observation: string;
+}
+
+const VALID_TRADE_CATEGORIES = new Set([
+  'Ações',
+  'FIIs',
+  'Exterior',
+  'Renda Fixa',
+  'Reserva de Emergência',
+  'Cripto',
+]);
+
+const B3_ETF_SET_AI = new Set([
+  'BOVA11', 'IVVB11', 'SMAL11', 'GOLD11', 'HASH11', 'QBTC11', 'QETH11', 'WRLD11',
+  'SPXI11', 'DIVO11', 'NDIV11', 'NASD11', 'XFIX11', 'IMAB11', 'IRFM11', 'B5P211',
+  'LFTS11', 'LFTB11', 'USDB11', 'EURP11', 'ACWI11',
+]);
+
+const B3_UNIT_SET_AI = new Set([
+  'TAEE11', 'SAPR11', 'KLBN11', 'SANB11', 'BPAC11', 'ENGI11', 'ALUP11', 'SULA11', 'IGTI11', 'BRBI11',
+]);
+
+function normalizeExtractedBroker(raw: string): string {
+  const upper = String(raw || '').trim().toUpperCase();
+  if (!upper) return '';
+  if (upper.includes('ION') || upper.includes('ÍON') || upper.includes('ITAU') || upper.includes('ITAÚ')) return 'Itaú Corretora';
+  if (upper.includes('INTER')) return 'Banco Inter';
+  if (upper.includes('CLEAR')) return 'Clear Corretora';
+  if (upper.includes('XP')) return 'XP Investimentos';
+  if (upper.includes('BTG')) return 'BTG Pactual';
+  if (upper.includes('RICO')) return 'Rico Investimentos';
+  if (upper.includes('NUINVEST') || upper.includes('NU INVEST') || upper.includes('NUBANK')) return 'NuInvest';
+  if (upper.includes('TORO')) return 'Toro Investimentos';
+  if (upper.includes('AVENUE')) return 'Avenue';
+  if (upper.includes('NOMAD')) return 'Nomad';
+  if (upper.includes('BINANCE')) return 'Binance';
+  if (upper.includes('AGORA') || upper.includes('ÁGORA') || upper.includes('BRADESCO')) return 'Ágora / Bradesco';
+  if (upper.includes('SANTANDER')) return 'Santander Corretora';
+  if (upper.includes('BANCO DO BRASIL') || upper === 'BB') return 'BB Investimentos';
+  return String(raw || '').trim();
+}
+
+function resolveMimeType(fileName: string, rawMime: string): string {
+  const m = String(rawMime || '').toLowerCase();
+  if (m.startsWith('image/') || m === 'application/pdf') return m;
+  const ext = fileName.toLowerCase().split('.').pop() || '';
+  if (ext === 'png') return 'image/png';
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'gif') return 'image/gif';
+  if (ext === 'heic') return 'image/heic';
+  if (ext === 'heif') return 'image/heif';
+  if (ext === 'pdf') return 'application/pdf';
+  return 'image/png';
+}
+
+function normalizeIsoDate(raw: string): string {
+  const s = String(raw || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const br = s.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (br) return `${br[3]}-${br[2]}-${br[1]}`;
+  return new Date().toISOString().slice(0, 10);
+}
+
+function inferCategoryFromTicker(
+  ticker: string,
+  aiCategory: string,
+  currency: 'BRL' | 'USD',
+  knownMap: Map<string, string>
+): ExtractedMediaTrade['category'] {
+  if (ticker && knownMap.has(ticker)) {
+    const knownCat = knownMap.get(ticker)!;
+    if (VALID_TRADE_CATEGORIES.has(knownCat)) return knownCat as ExtractedMediaTrade['category'];
+  }
+  if (ticker) {
+    if (ticker.startsWith('TESOURO')) {
+      return ticker.includes('SELIC') ? 'Reserva de Emergência' : 'Renda Fixa';
+    }
+    if (/^(CDB|LCI|LCA|CRI|CRA|DEB|RDB)/i.test(ticker)) return 'Renda Fixa';
+    if (B3_ETF_SET_AI.has(ticker)) {
+      return ['IVVB11', 'WRLD11', 'SPXI11', 'NASD11', 'ACWI11', 'EURP11'].includes(ticker) ? 'Exterior' : 'Ações';
+    }
+    if (B3_UNIT_SET_AI.has(ticker)) return 'Ações';
+    if (/^[A-Z]{4}11$/.test(ticker)) return 'FIIs';
+    if (/^[A-Z]{4}[3456]$/.test(ticker)) return 'Ações';
+  }
+  if (VALID_TRADE_CATEGORIES.has(aiCategory)) {
+    return aiCategory as ExtractedMediaTrade['category'];
+  }
+  if (currency === 'USD') return 'Exterior';
+  return 'Ações';
+}
+
+export async function extractTradesFromMedia(
+  files: Array<{ originalname: string; mimetype: string; buffer: Buffer }>,
+  knownAssets: Array<{ ticker: string; name?: string; category?: string }> = []
+): Promise<{
+  trades: ExtractedMediaTrade[];
+  fileSummaries: Array<{ fileName: string; brokerDetected: string; tradeCount: number; notes: string; error?: string }>;
+  modelUsed: string;
+}> {
+  const ai = getClient();
+  if (!ai) {
+    throw new Error(
+      'Chave GEMINI_API_KEY não configurada no servidor. Configure a variável GEMINI_API_KEY no Render para ler prints e notas com IA.'
+    );
+  }
+
+  const knownMap = new Map<string, string>();
+  for (const a of knownAssets) {
+    if (a?.ticker && a?.category) {
+      knownMap.set(String(a.ticker).trim().toUpperCase(), String(a.category));
+    }
+  }
+
+  const knownHint =
+    knownAssets.length > 0
+      ? `Ativos já existentes na carteira do usuário (use para reconhecimento se o nome aparecer no print): ${knownAssets
+          .slice(0, 60)
+          .map((a) => `${a.ticker}${a.name && a.name !== a.ticker ? ` (${a.name})` : ''} [${a.category || ''}]`)
+          .join(', ')}.`
+      : '';
+
+  const schema = {
+    type: Type.OBJECT,
+    properties: {
+      brokerDetected: { type: Type.STRING },
+      notes: { type: Type.STRING },
+      trades: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            ticker: { type: Type.STRING },
+            productName: { type: Type.STRING },
+            type: { type: Type.STRING },
+            date: { type: Type.STRING },
+            time: { type: Type.STRING },
+            quantity: { type: Type.NUMBER },
+            unitPrice: { type: Type.NUMBER },
+            totalValue: { type: Type.NUMBER },
+            fees: { type: Type.NUMBER },
+            currency: { type: Type.STRING },
+            category: { type: Type.STRING },
+            status: { type: Type.STRING },
+            needsTickerReview: { type: Type.BOOLEAN },
+            confidence: { type: Type.STRING },
+            observation: { type: Type.STRING },
+          },
+          required: ['ticker', 'type', 'date', 'quantity', 'unitPrice', 'totalValue', 'currency', 'category'],
+        },
+      },
+    },
+    required: ['brokerDetected', 'trades'],
+  };
+
+  const systemInstruction = `Você é um especialista em leitura (OCR/Visão) de prints de aplicativos de corretoras brasileiras/internacionais e notas de corretagem (SINACOR, Itaú/Íon, Banco Inter, XP, Rico, NuInvest, BTG Pactual, Clear, Tesouro Direto, Avenue, Nomad, Binance).
+Extraia TODAS as operações de compra ou venda visíveis na imagem/PDF em JSON estrito seguindo estas regras:
+1. Um mesmo print pode conter MÚLTIPLAS ordens (ex.: "Compra ITUB4 2 x R$ 42,42" e "Compra BBAS3 90 x R$ 17,13" sob o mesmo cabeçalho de data "01 de dezembro de 2026"). Extraia TODAS elas.
+2. NUNCA invente ou chute um ticker/produto se o nome do ativo não estiver visível no print (por exemplo, telas "ordem solicitada" onde "informações do produto" está recolhido ou cortado). Nesses casos, retorne ticker: "", productName: "", needsTickerReview: true e explique em observation ("Nome do ativo/produto não visível no print — informe antes de importar").
+3. Números no padrão brasileiro: "0,04" = 0.04, "1,02" = 1.02, "R$ 812,73" = 812.73, "R$ 1.234,56" = 1234.56.
+4. Datas: converta SEMPRE para YYYY-MM-DD (ex.: "01 de dezembro de 2026" ou "01/12/2026" -> "2026-12-01").
+5. Se "preço unitário" estiver como "-" ou ausente, mas houver "quantidade" e "valor total", calcule unitPrice = totalValue / quantity (ex.: 812.73 / 0.04 = 20318.25) e registre isso em observation. Se houver quantidade e preço unitário, calcule totalValue = quantity * unitPrice.
+6. Remova o sufixo "F" de mercado fracionário em ações B3 (ex.: ITUB4F -> ITUB4, BBAS3F -> BBAS3).
+7. Ignore ordens claramente "Cancelada", "Rejeitada" ou "Expirada". INCLUA ordens "Confirmada", "Executada", "Liquidada" e "Em liquidação", informando o status exato no campo status.
+8. Para "type", use estritamente "buy" (compra/aplicação) ou "sell" (venda/resgate). Se não estiver explícito "Venda" ou "Resgate" em uma tela de "ordem solicitada", assuma "buy".
+9. Para "currency", use "BRL" (R$) ou "USD" (US$/$).
+10. Para "category", use exatamente um de: "Ações", "FIIs", "Exterior", "Renda Fixa", "Reserva de Emergência", "Cripto". Dica: ordens fracionadas sem ticker como 0,04 ou 1,02 com valor unitário ~R$ 900 a R$ 20.000 em app bancário costumam ser "Renda Fixa" (Tesouro Direto).
+11. Se houver taxas (corretagem, emolumentos, taxa de liquidação) em nota de corretagem, rateie proporcionalmente no campo "fees" de cada operação (ou 0 se não houver).`;
+
+  const modelsToTry = Array.from(new Set([PRIMARY_MODEL, FALLBACK_MODEL, 'gemini-2.0-flash']));
+  let lastModelUsed = FALLBACK_MODEL;
+
+  const perFileResults = await Promise.all(
+    files.map(async (file, fileIndex) => {
+      const mimeType = resolveMimeType(file.originalname, file.mimetype);
+      const base64 = file.buffer.toString('base64');
+      const prompt = `Analise este arquivo ("${file.originalname}") e extraia todas as negociações/ordens de ativos.\n${knownHint}`;
+
+      let parsed: any = null;
+      let lastErr = '';
+
+      for (const model of modelsToTry) {
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { inlineData: { mimeType, data: base64 } },
+                  { text: prompt },
+                ],
+              },
+            ],
+            config: {
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema: schema,
+            },
+          });
+
+          if (response.text) {
+            parsed = JSON.parse(response.text);
+            lastModelUsed = model;
+            break;
+          }
+        } catch (err: any) {
+          lastErr = err?.message || String(err);
+        }
+      }
+
+      if (!parsed) {
+        return {
+          summary: {
+            fileName: file.originalname,
+            brokerDetected: '',
+            tradeCount: 0,
+            notes: '',
+            error: lastErr || 'Não foi possível ler o arquivo com Gemini Vision.',
+          },
+          trades: [] as ExtractedMediaTrade[],
+        };
+      }
+
+      const brokerDetected = normalizeExtractedBroker(parsed.brokerDetected || '');
+      const rawTrades: any[] = Array.isArray(parsed.trades) ? parsed.trades : [];
+      const cleanedTrades: ExtractedMediaTrade[] = [];
+
+      for (const rt of rawTrades) {
+        const statusStr = String(rt.status || '').trim();
+        if (/cancelad|rejeitad|expirad/i.test(statusStr)) continue;
+
+        let rawTicker = String(rt.ticker || '').trim().toUpperCase();
+        if (/^[A-Z]{4}\d{1,2}F$/.test(rawTicker)) {
+          rawTicker = rawTicker.slice(0, -1);
+        }
+
+        const productName = String(rt.productName || '').trim();
+        const quantity = Number(rt.quantity) || 0;
+        let unitPrice = Number(rt.unitPrice) || 0;
+        let totalValue = Number(rt.totalValue) || 0;
+        const fees = Math.max(0, Number(rt.fees) || 0);
+        const obsParts: string[] = [];
+        if (rt.observation) obsParts.push(String(rt.observation).trim());
+
+        if (quantity > 0 && unitPrice <= 0 && totalValue > 0) {
+          unitPrice = Number((totalValue / quantity).toFixed(4));
+          if (!obsParts.some((o) => /calculad/i.test(o))) {
+            obsParts.push('Preço unitário calculado pelo valor total ÷ quantidade');
+          }
+        } else if (quantity > 0 && unitPrice > 0 && totalValue <= 0) {
+          totalValue = Number((quantity * unitPrice).toFixed(2));
+        } else if (quantity <= 0 && unitPrice > 0 && totalValue > 0) {
+          // edge case: missing qty
+          totalValue = Number(totalValue.toFixed(2));
+        }
+
+        // Skip completely empty phantom rows
+        if (quantity <= 0 && totalValue <= 0 && !rawTicker) continue;
+
+        const currency: 'BRL' | 'USD' = String(rt.currency || '').toUpperCase() === 'USD' ? 'USD' : 'BRL';
+        const txType: 'buy' | 'sell' = String(rt.type || '').toLowerCase().includes('sell') ||
+          String(rt.type || '').toLowerCase().includes('vend') ||
+          String(rt.type || '').toLowerCase().includes('resgat')
+          ? 'sell'
+          : 'buy';
+        const category = inferCategoryFromTicker(rawTicker, String(rt.category || ''), currency, knownMap);
+        const needsTickerReview = Boolean(rt.needsTickerReview) || !rawTicker;
+
+        if (needsTickerReview && !obsParts.some((o) => /ativo|ticker|produto/i.test(o))) {
+          obsParts.push('Informe o ativo/ticker antes de importar');
+        }
+
+        const confidenceRaw = String(rt.confidence || '').toLowerCase();
+        const confidence: 'high' | 'medium' | 'low' =
+          confidenceRaw === 'high' || confidenceRaw === 'medium' || confidenceRaw === 'low'
+            ? confidenceRaw
+            : needsTickerReview
+            ? 'medium'
+            : 'high';
+
+        cleanedTrades.push({
+          sourceFile: file.originalname,
+          sourceFileIndex: fileIndex,
+          ticker: rawTicker,
+          productName,
+          type: txType,
+          date: normalizeIsoDate(rt.date),
+          time: String(rt.time || '').trim(),
+          quantity,
+          unitPrice,
+          totalValue,
+          fees,
+          currency,
+          category,
+          broker: brokerDetected,
+          status: statusStr || 'Confirmada',
+          needsTickerReview,
+          confidence,
+          observation: obsParts.join(' · '),
+        });
+      }
+
+      return {
+        summary: {
+          fileName: file.originalname,
+          brokerDetected,
+          tradeCount: cleanedTrades.length,
+          notes: String(parsed.notes || '').trim(),
+        },
+        trades: cleanedTrades,
+      };
+    })
+  );
+
+  return {
+    trades: perFileResults.flatMap((r) => r.trades),
+    fileSummaries: perFileResults.map((r) => r.summary),
+    modelUsed: lastModelUsed,
+  };
+}
+

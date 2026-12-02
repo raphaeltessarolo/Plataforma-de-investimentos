@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
 import Papa from 'papaparse';
-import { Plus, Trash2, Upload, RotateCcw, Search, Loader2, Coins } from 'lucide-react';
+import { Plus, Trash2, Upload, RotateCcw, Search, Loader2, Coins, Camera } from 'lucide-react';
 import { Asset, AssetCategory, Broker } from '../types';
 import { usePortfolio } from '../contexts/PortfolioContext';
 import { useQuotes } from '../contexts/QuotesContext';
@@ -10,6 +10,7 @@ import { formatDateBR, formatQuantity, todayISO, uid } from '../utils/formatters
 import { inferAssetSector } from '../utils/sectorCatalog';
 import { isBinanceSpreadsheet, parseBinanceSpreadsheet } from '../utils/binanceImport';
 import { BinanceSyncModal } from '../components/BinanceSyncModal';
+import { TradeScreenshotImportModal } from '../components/TradeScreenshotImportModal';
 
 const B3_ETF_TICKERS = new Set([
   'BOVA11', 'IVVB11', 'SMAL11', 'GOLD11', 'HASH11', 'QBTC11', 'QETH11', 'WRLD11',
@@ -232,6 +233,7 @@ export function TransactionsPage() {
   const [skipFuturesOnImport, setSkipFuturesOnImport] = useState(true);
   const [importing, setImporting] = useState(false);
   const [showBinanceModal, setShowBinanceModal] = useState(false);
+  const [showScreenshotModal, setShowScreenshotModal] = useState(false);
 
   const [filterSearch, setFilterSearch] = useState('');
   const [filterType, setFilterType] = useState<'all' | 'buy' | 'sell'>('all');
@@ -624,6 +626,15 @@ export function TransactionsPage() {
 
           <button
             type="button"
+            onClick={() => setShowScreenshotModal(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-3.5 py-2 text-xs font-bold text-white shadow-2xs hover:bg-teal-700"
+          >
+            <Camera className="h-3.5 w-3.5" />
+            Importar Print / Nota (IA)
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowBinanceModal(true)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-bold text-slate-950 shadow-2xs hover:bg-amber-300"
           >
@@ -920,6 +931,7 @@ export function TransactionsPage() {
       </div>
 
       <BinanceSyncModal open={showBinanceModal} onClose={() => setShowBinanceModal(false)} />
+      <TradeScreenshotImportModal open={showScreenshotModal} onClose={() => setShowScreenshotModal(false)} />
     </div>
   );
 }

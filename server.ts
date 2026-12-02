@@ -21,6 +21,7 @@ import {
 } from './server/statementsService.js';
 import {
   extractStatementFromPdfText,
+  extractTradesFromMedia,
   runAdvisorChat,
   runAssetAnalysis,
   runPortfolioAudit,
@@ -379,6 +380,41 @@ async function startServer() {
       res.json(result);
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Erro na análise de demonstrativos' });
+    }
+  });
+
+  // Multimodal Trade Extraction from Screenshots / Brokerage Notes (Images & PDF)
+  app.post('/api/ai/extract-trades-from-media', upload.array('files', 10), async (req, res) => {
+    try {
+      const files = (req.files as Express.Multer.File[]) || [];
+      if (files.length === 0) {
+        res.status(400).json({ error: 'Envie ao menos uma imagem (print) ou PDF de nota de negociação.' });
+        return;
+      }
+
+      let knownAssets: Array<{ ticker: string; name?: string; category?: string }> = [];
+      if (req.body?.knownAssets) {
+        try {
+          const parsed = JSON.parse(String(req.body.knownAssets));
+          if (Array.isArray(parsed)) knownAssets = parsed;
+        } catch {
+          // ignore malformed knownAssets hint
+        }
+      }
+
+      const result = await extractTradesFromMedia(
+        files.map((f) => ({
+          originalname: f.originalname,
+          mimetype: f.mimetype,
+          buffer: f.buffer,
+        })),
+        knownAssets
+      );
+      res.json(result);
+    } catch (err: any) {
+      const msg = err?.message || 'Erro ao extrair negociações das imagens';
+      const status = msg.includes('GEMINI_API_KEY') ? 503 : 500;
+      res.status(status).json({ error: msg });
     }
   });
 
