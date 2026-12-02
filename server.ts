@@ -106,7 +106,7 @@ async function startServer() {
       service: 'InvestDash API',
       version: '2.0.0',
       aiConfigured: Boolean(process.env.GEMINI_API_KEY),
-      aiModel: process.env.GEMINI_MODEL || 'gemini-4-hydrogen',
+      aiModel: process.env.GEMINI_MODEL || 'gemini-3.8-flash',
       firebaseConfigured: fb.configured,
       timestamp: new Date().toISOString(),
     });

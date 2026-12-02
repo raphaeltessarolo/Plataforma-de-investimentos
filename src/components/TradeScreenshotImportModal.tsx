@@ -791,32 +791,41 @@ export function TradeScreenshotImportModal({
             </div>
           )}
 
-          {/* Per-file summary pills */}
+          {/* Per-file summary pills & errors */}
           {fileSummaries.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2 text-[11px]">
-              {fileSummaries.map((fs, i) => (
-                <div
-                  key={`${fs.fileName}-${i}`}
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium ${
-                    fs.error
-                      ? 'border-red-200 bg-red-50 text-red-700'
-                      : 'border-slate-200 bg-slate-50 text-slate-700'
-                  }`}
-                >
-                  <span className="font-semibold">{fs.fileName}:</span>
-                  {fs.error ? (
-                    <span>{fs.error}</span>
-                  ) : (
-                    <span>
-                      {fs.tradeCount} ordem(ns)
-                      {fs.brokerDetected ? ` · ${fs.brokerDetected}` : ''}
-                    </span>
-                  )}
-                </div>
-              ))}
-              {modelUsed && (
-                <span className="ml-auto text-[10px] text-slate-400">IA: {modelUsed}</span>
-              )}
+            <div className="space-y-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-2">
+                {fileSummaries
+                  .filter((fs) => !fs.error)
+                  .map((fs, i) => (
+                    <div
+                      key={`ok-${fs.fileName}-${i}`}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 font-medium text-slate-700"
+                    >
+                      <span className="font-semibold">{fs.fileName}:</span>
+                      <span>
+                        {fs.tradeCount} ordem(ns)
+                        {fs.brokerDetected ? ` · ${fs.brokerDetected}` : ''}
+                      </span>
+                    </div>
+                  ))}
+                {modelUsed && (
+                  <span className="ml-auto text-[10px] text-slate-400">IA: {modelUsed}</span>
+                )}
+              </div>
+              {fileSummaries
+                .filter((fs) => Boolean(fs.error))
+                .map((fs, i) => (
+                  <div
+                    key={`err-${fs.fileName}-${i}`}
+                    className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-red-800"
+                  >
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
+                    <div className="min-w-0 break-words">
+                      <span className="font-bold">{fs.fileName}:</span> {fs.error}
+                    </div>
+                  </div>
+                ))}
             </div>
           )}
 

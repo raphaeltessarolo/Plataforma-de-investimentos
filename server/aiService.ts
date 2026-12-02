@@ -3,13 +3,90 @@ import type { Response } from 'express';
 import { fetchSingleQuote } from './marketService.js';
 import { getOrIngestCompanyBundle, queryScreener } from './statementsService.js';
 
-const PRIMARY_MODEL = process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
-const FALLBACK_MODEL = 'gemini-2.5-flash';
+const PRIMARY_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash';
+const FALLBACK_MODEL = 'gemini-3.8-flash';
+const STATIC_FALLBACK_MODELS = ['gemini-3.8-flash', 'gemini-3.0-flash', 'gemini-2.5-flash', 'gemini-2.5-pro'];
+
+let cachedWorkingModel: string | null = null;
+let discoveredModelsCache: { models: string[]; ts: number } | null = null;
+const DISCOVERY_TTL_MS = 30 * 60 * 1000;
 
 function getClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
   return new GoogleGenAI({ apiKey });
+}
+
+function extractReadableAiError(err: any): string {
+  const raw = String(err?.message || err || '').trim();
+  if (!raw) return 'Erro desconhecido ao comunicar com a API do Gemini.';
+  try {
+    const start = raw.indexOf('{');
+    if (start >= 0) {
+      const parsed = JSON.parse(raw.slice(start));
+      if (parsed?.error?.message) return String(parsed.error.message);
+    }
+  } catch {
+    // keep raw
+  }
+  return raw;
+}
+
+function scoreDiscoveredGeminiModel(modelId: string): number {
+  const id = modelId.toLowerCase();
+  const verMatch = id.match(/gemini-(\d+)(?:\.(\d+))?/);
+  const major = verMatch ? Number(verMatch[1]) : 0;
+  const minor = verMatch && verMatch[2] ? Number(verMatch[2]) : 0;
+  let score = major * 100 + minor * 10;
+  if (id.includes('flash') && !id.includes('lite')) score += 25;
+  else if (id.includes('pro')) score += 15;
+  else if (id.includes('flash-lite') || id.includes('lite')) score += 10;
+  if (id.includes('preview') || id.includes('exp')) score -= 4;
+  if (id.includes('latest')) score += 5;
+  return score;
+}
+
+async function discoverAvailableGeminiModels(ai: GoogleGenAI): Promise<string[]> {
+  if (discoveredModelsCache && Date.now() - discoveredModelsCache.ts < DISCOVERY_TTL_MS) {
+    return discoveredModelsCache.models;
+  }
+  try {
+    const pager = await ai.models.list({ config: { pageSize: 100 } });
+    const found: string[] = [];
+    let count = 0;
+    for await (const m of pager) {
+      count += 1;
+      if (count > 150) break;
+      const rawName = String((m as any)?.name || '');
+      const id = rawName.replace(/^models\//, '').trim();
+      if (!id || !id.toLowerCase().startsWith('gemini-')) continue;
+      if (/(embedding|imagen|veo|tts|audio|live|aqa|robotics|computer-use|deep-research|learnlm|gemma)/i.test(id)) {
+        continue;
+      }
+      const actions = (m as any)?.supportedActions;
+      if (Array.isArray(actions) && actions.length > 0 && !actions.includes('generateContent')) {
+        continue;
+      }
+      found.push(id);
+    }
+    const sorted = Array.from(new Set(found)).sort(
+      (a, b) => scoreDiscoveredGeminiModel(b) - scoreDiscoveredGeminiModel(a)
+    );
+    discoveredModelsCache = { models: sorted, ts: Date.now() };
+    return sorted;
+  } catch {
+    return [];
+  }
+}
+
+function getInitialCandidateModels(): string[] {
+  return Array.from(
+    new Set(
+      [cachedWorkingModel, PRIMARY_MODEL, ...STATIC_FALLBACK_MODELS].filter(
+        (m): m is string => Boolean(m && m.trim())
+      )
+    )
+  );
 }
 
 async function generateWithFallback(params: {
@@ -21,49 +98,52 @@ async function generateWithFallback(params: {
   const ai = getClient();
   if (!ai) return null;
 
-  const modelsToTry = [PRIMARY_MODEL, FALLBACK_MODEL];
-  for (const model of modelsToTry) {
-    try {
-      const config: any = {};
-      if (params.systemInstruction) config.systemInstruction = params.systemInstruction;
+  const tried = new Set<string>();
+  const tryModels = async (models: string[]) => {
+    for (const model of models) {
+      if (tried.has(model)) continue;
+      tried.add(model);
+
+      const attemptConfigs: any[] = [];
+      const baseConfig: any = {};
+      if (params.systemInstruction) baseConfig.systemInstruction = params.systemInstruction;
       if (params.responseSchema) {
-        config.responseMimeType = 'application/json';
-        config.responseSchema = params.responseSchema;
+        baseConfig.responseMimeType = 'application/json';
+        baseConfig.responseSchema = params.responseSchema;
       }
       if (params.useThinking) {
-        config.thinkingConfig = { thinkingLevel: ThinkingLevel.MEDIUM };
+        attemptConfigs.push({ ...baseConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } });
       }
+      attemptConfigs.push(baseConfig);
 
-      const response = await ai.models.generateContent({
-        model,
-        contents: params.contents,
-        config,
-      });
-
-      const text = response.text;
-      if (text) return { text, modelUsed: model };
-    } catch (err: any) {
-      // If thinkingLevel is unsupported on fallback model or model not found, retry next
-      if (model === FALLBACK_MODEL && params.useThinking) {
+      for (const config of attemptConfigs) {
         try {
-          const retryConfig: any = {};
-          if (params.systemInstruction) retryConfig.systemInstruction = params.systemInstruction;
-          if (params.responseSchema) {
-            retryConfig.responseMimeType = 'application/json';
-            retryConfig.responseSchema = params.responseSchema;
-          }
-          const resp = await ai.models.generateContent({
-            model: FALLBACK_MODEL,
+          const response = await ai.models.generateContent({
+            model,
             contents: params.contents,
-            config: retryConfig,
+            config,
           });
-          if (resp.text) return { text: resp.text, modelUsed: FALLBACK_MODEL };
-        } catch {
-          return null;
+          const text = response.text;
+          if (text) {
+            cachedWorkingModel = model;
+            return { text, modelUsed: model };
+          }
+        } catch (err: any) {
+          const msg = extractReadableAiError(err);
+          // If model itself is not found (404), don't waste a second config retry on it
+          if (/not found|no longer available|404/i.test(msg)) break;
         }
       }
-      void err;
     }
+    return null;
+  };
+
+  const firstPass = await tryModels(getInitialCandidateModels());
+  if (firstPass) return firstPass;
+
+  const discovered = await discoverAvailableGeminiModels(ai);
+  if (discovered.length > 0) {
+    return tryModels(discovered.slice(0, 4));
   }
   return null;
 }
@@ -893,35 +973,52 @@ Posições (${(portfolioContext?.positions || []).length}): ${(portfolioContext?
         parts: [{ text: m.content }],
       }));
 
-      const model = PRIMARY_MODEL;
-      let usedModel = model;
+      let usedModel = cachedWorkingModel || PRIMARY_MODEL;
 
       // Up to 3 tool-calling rounds
       for (let round = 0; round < 3; round++) {
-        let resp: any;
-        try {
-          resp = await ai.models.generateContent({
-            model: usedModel,
-            contents,
-            config: {
-              systemInstruction,
-              tools: [{ functionDeclarations: GLOBAL_CHAT_TOOL_DECLARATIONS as any }],
-            },
-          });
-        } catch {
-          if (usedModel !== FALLBACK_MODEL) {
-            usedModel = FALLBACK_MODEL;
+        let resp: any = null;
+        const candidates = Array.from(new Set([usedModel, ...getInitialCandidateModels()]));
+        for (const candidate of candidates) {
+          try {
             resp = await ai.models.generateContent({
-              model: usedModel,
+              model: candidate,
               contents,
               config: {
                 systemInstruction,
                 tools: [{ functionDeclarations: GLOBAL_CHAT_TOOL_DECLARATIONS as any }],
               },
             });
-          } else {
-            throw new Error('Gemini unavailable');
+            usedModel = candidate;
+            cachedWorkingModel = candidate;
+            break;
+          } catch {
+            // try next candidate
           }
+        }
+        if (!resp) {
+          const discovered = await discoverAvailableGeminiModels(ai);
+          for (const candidate of discovered.slice(0, 3)) {
+            if (candidates.includes(candidate)) continue;
+            try {
+              resp = await ai.models.generateContent({
+                model: candidate,
+                contents,
+                config: {
+                  systemInstruction,
+                  tools: [{ functionDeclarations: GLOBAL_CHAT_TOOL_DECLARATIONS as any }],
+                },
+              });
+              usedModel = candidate;
+              cachedWorkingModel = candidate;
+              break;
+            } catch {
+              // try next discovered model
+            }
+          }
+        }
+        if (!resp) {
+          throw new Error('Gemini unavailable');
         }
 
         const calls = resp.functionCalls;
@@ -1307,45 +1404,81 @@ Extraia TODAS as operações de compra ou venda visíveis na imagem/PDF em JSON 
 10. Para "category", use exatamente um de: "Ações", "FIIs", "Exterior", "Renda Fixa", "Reserva de Emergência", "Cripto". Dica: ordens fracionadas sem ticker como 0,04 ou 1,02 com valor unitário ~R$ 900 a R$ 20.000 em app bancário costumam ser "Renda Fixa" (Tesouro Direto).
 11. Se houver taxas (corretagem, emolumentos, taxa de liquidação) em nota de corretagem, rateie proporcionalmente no campo "fees" de cada operação (ou 0 se não houver).`;
 
-  const modelsToTry = Array.from(new Set([PRIMARY_MODEL, FALLBACK_MODEL, 'gemini-2.0-flash']));
-  let lastModelUsed = FALLBACK_MODEL;
+  const initialModels = getInitialCandidateModels();
+  let lastModelUsed = cachedWorkingModel || FALLBACK_MODEL;
+
+  const parseJsonLoose = (raw: string) => {
+    const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    return JSON.parse(cleaned);
+  };
 
   const perFileResults = await Promise.all(
     files.map(async (file, fileIndex) => {
       const mimeType = resolveMimeType(file.originalname, file.mimetype);
       const base64 = file.buffer.toString('base64');
-      const prompt = `Analise este arquivo ("${file.originalname}") e extraia todas as negociações/ordens de ativos.\n${knownHint}`;
+      const prompt = `Analise este arquivo ("${file.originalname}") e extraia todas as negociações/ordens de ativos em JSON com os campos { brokerDetected, notes, trades: [{ ticker, productName, type, date, time, quantity, unitPrice, totalValue, fees, currency, category, status, needsTickerReview, confidence, observation }] }.\n${knownHint}`;
 
       let parsed: any = null;
       let lastErr = '';
+      const tried = new Set<string>();
 
-      for (const model of modelsToTry) {
-        try {
-          const response = await ai.models.generateContent({
-            model,
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  { inlineData: { mimeType, data: base64 } },
-                  { text: prompt },
-                ],
-              },
-            ],
-            config: {
+      const runOnModels = async (models: string[]) => {
+        for (const model of models) {
+          if (tried.has(model)) continue;
+          tried.add(model);
+
+          const configs = [
+            {
               systemInstruction,
               responseMimeType: 'application/json',
               responseSchema: schema,
             },
-          });
+            {
+              systemInstruction,
+              responseMimeType: 'application/json',
+            },
+          ];
 
-          if (response.text) {
-            parsed = JSON.parse(response.text);
-            lastModelUsed = model;
-            break;
+          for (const config of configs) {
+            try {
+              const response = await ai.models.generateContent({
+                model,
+                contents: [
+                  {
+                    role: 'user',
+                    parts: [
+                      { inlineData: { mimeType, data: base64 } },
+                      { text: prompt },
+                    ],
+                  },
+                ],
+                config,
+              });
+
+              if (response.text) {
+                parsed = parseJsonLoose(response.text);
+                cachedWorkingModel = model;
+                lastModelUsed = model;
+                return true;
+              }
+            } catch (err: any) {
+              const readable = extractReadableAiError(err);
+              lastErr = `[${model}] ${readable}`;
+              // If model doesn't exist or auth/quota failed, don't retry same model with different config
+              if (/not found|no longer available|404|api key|permission|401|403|quota|429/i.test(readable)) {
+                break;
+              }
+            }
           }
-        } catch (err: any) {
-          lastErr = err?.message || String(err);
+        }
+        return false;
+      };
+
+      const okFirst = await runOnModels(initialModels);
+      if (!okFirst) {
+        const discovered = await discoverAvailableGeminiModels(ai);
+        if (discovered.length > 0) {
+          await runOnModels(discovered.slice(0, 5));
         }
       }
 
