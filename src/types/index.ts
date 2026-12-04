@@ -350,9 +350,104 @@ export interface CompanyStatementAIResult {
   modelUsed?: string;
 }
 
+// Google Sheets Integration: Radar Elder (Triple Screen + Fundamentos 3 Anos)
+export interface ElderRadarRow {
+  ticker: string;
+  classe: string;
+  precoAtual: number | null;
+  precoAtualRaw: string;
+  moeda: 'BRL' | 'USD';
+  dataRef: string;
+  mme26M: number | null;
+  mme26MRaw: string;
+  inclMme26M: string;
+  macdHistM: number | null;
+  macdHistMRaw: string;
+  inclMacdM: string;
+  statusTela1: string;
+  mme26S: number | null;
+  mme26SRaw: string;
+  distMme26S: number | null;
+  distMme26SRaw: string;
+  canalSupS: number | null;
+  canalSupSRaw: string;
+  canalInfS: number | null;
+  canalInfSRaw: string;
+  coefCanal: number | null;
+  coefCanalRaw: string;
+  indiceForca2S: number | null;
+  indiceForca2SRaw: string;
+  poderUrsos13S: number | null;
+  poderUrsos13SRaw: string;
+  estocLento: number | null;
+  estocLentoRaw: string;
+  vereditoElder: string;
+  zonaDeValor: string;
+  pl: number | null;
+  plRaw: string;
+  lpa: number | null;
+  lpaRaw: string;
+  roe: number | null;
+  roeRaw: string;
+  margemLiquida: number | null;
+  margemLiquidaRaw: string;
+  pvp: number | null;
+  pvpRaw: string;
+  marketCap: number | null;
+  marketCapRaw: string;
+  fonteFundamentos: string;
+}
+
+export interface ElderRadarResponse {
+  configured: boolean;
+  source: 'sheets-api-v4' | 'public-csv' | 'unconfigured';
+  cached: boolean;
+  fetchedAt: string;
+  metadata: {
+    ultimaAtualizacao: string;
+    selicMeta: number | null;
+    selicMetaRaw: string;
+  };
+  rows: ElderRadarRow[];
+  error?: string;
+}
+
+export interface ElderFundamentoRow {
+  ticker: string;
+  anoRef: string;
+  anoSortKey: number;
+  moeda: 'BRL' | 'USD';
+  receitaLiquida: number | null;
+  receitaLiquidaRaw: string;
+  ebitdaEbit: number | null;
+  ebitdaEbitRaw: string;
+  lucroLiquido: number | null;
+  lucroLiquidoRaw: string;
+  margemLiquida: number | null;
+  margemLiquidaRaw: string;
+  roe: number | null;
+  roeRaw: string;
+  divLiqEbitda: number | null;
+  divLiqEbitdaRaw: string;
+  dy: number | null;
+  dyRaw: string;
+  observacaoOrigem: string;
+}
+
+export interface ElderFundamentosResponse {
+  configured: boolean;
+  source: 'sheets-api-v4' | 'public-csv' | 'unconfigured';
+  cached: boolean;
+  fetchedAt: string;
+  rows: ElderFundamentoRow[];
+  error?: string;
+}
+
 // Global Chatbot Types
 export type AppPageId =
   | 'dashboard'
+  | 'elder-triple-screen'
+  | 'elder-fundamentos'
   | 'screener'
   | 'ai-advisor'
   | 'sectors'

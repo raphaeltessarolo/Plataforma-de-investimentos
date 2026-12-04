@@ -11,6 +11,9 @@ export interface ToastItem {
 interface UIContextValue {
   activePage: AppPageId;
   setActivePage: (page: AppPageId) => void;
+  elderSelectedTicker: string;
+  setElderSelectedTicker: (ticker: string) => void;
+  openElderFundamentosForTicker: (ticker: string) => void;
   hideValues: boolean;
   toggleHideValues: () => void;
   maskCurrency: (value: number, currency?: AssetCurrency) => string;
@@ -25,6 +28,7 @@ const UIContext = createContext<UIContextValue | null>(null);
 
 export function UIProvider({ children }: { children: React.ReactNode }) {
   const [activePage, setActivePage] = useState<AppPageId>('dashboard');
+  const [elderSelectedTicker, setElderSelectedTicker] = useState<string>('');
   const [hideValues, setHideValues] = useState<boolean>(() => {
     try {
       return localStorage.getItem('investdash_hide_values') === '1';
@@ -34,6 +38,12 @@ export function UIProvider({ children }: { children: React.ReactNode }) {
   });
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const openElderFundamentosForTicker = useCallback((ticker: string) => {
+    setElderSelectedTicker(ticker.trim().toUpperCase());
+    setActivePage('elder-fundamentos');
+    setMobileSidebarOpen(false);
+  }, []);
 
   const toggleHideValues = useCallback(() => {
     setHideValues((prev) => {
@@ -82,6 +92,9 @@ export function UIProvider({ children }: { children: React.ReactNode }) {
       value={{
         activePage,
         setActivePage,
+        elderSelectedTicker,
+        setElderSelectedTicker,
+        openElderFundamentosForTicker,
         hideValues,
         toggleHideValues,
         maskCurrency,

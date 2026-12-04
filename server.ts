@@ -14,6 +14,7 @@ import {
   searchMarketTickers,
 } from './server/marketService.js';
 import { getBinanceServerStatus, syncBinanceAccount } from './server/binanceService.js';
+import { getElderFundamentosData, getElderRadarData } from './server/elderSheetsService.js';
 import {
   getLiveCompanyBundle,
   publishStatement,
@@ -236,6 +237,46 @@ async function startServer() {
       res.json(result);
     } catch (err: any) {
       res.status(500).json({ ok: false, errorCode: 'API_ERROR', error: err?.message || 'Erro ao sincronizar Binance' });
+    }
+  });
+
+  // =========================================================================
+  // 1b. Google Sheets Integration — Radar Elder (Triple Screen & Fundamentos)
+  // =========================================================================
+  app.get('/api/elder/radar', async (req, res) => {
+    try {
+      const refresh = req.query.refresh === 'true' || req.query.refresh === '1';
+      const data = await getElderRadarData(refresh);
+      res.setHeader('Cache-Control', 'no-cache');
+      res.json(data);
+    } catch (err: any) {
+      res.status(502).json({
+        configured: Boolean(process.env.GOOGLE_SHEETS_ID),
+        source: 'unconfigured',
+        cached: false,
+        fetchedAt: new Date().toISOString(),
+        metadata: { ultimaAtualizacao: '', selicMeta: null, selicMetaRaw: '' },
+        rows: [],
+        error: err?.message || 'Erro ao carregar aba Radar_Elder da planilha Google Sheets.',
+      });
+    }
+  });
+
+  app.get('/api/elder/fundamentos', async (req, res) => {
+    try {
+      const refresh = req.query.refresh === 'true' || req.query.refresh === '1';
+      const data = await getElderFundamentosData(refresh);
+      res.setHeader('Cache-Control', 'no-cache');
+      res.json(data);
+    } catch (err: any) {
+      res.status(502).json({
+        configured: Boolean(process.env.GOOGLE_SHEETS_ID),
+        source: 'unconfigured',
+        cached: false,
+        fetchedAt: new Date().toISOString(),
+        rows: [],
+        error: err?.message || 'Erro ao carregar aba Fundamentos_3Anos da planilha Google Sheets.',
+      });
     }
   });
 

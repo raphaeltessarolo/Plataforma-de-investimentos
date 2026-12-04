@@ -21,6 +21,8 @@ const PAGE_TITLES: Record<AppPageId, string> = {
   emergency: 'Reserva de Emergência',
   'smart-aporte': 'Smart Aporte',
   fundamentals: 'Radar Graham & Bazin',
+  'elder-triple-screen': 'Triple Screen (Radar Elder)',
+  'elder-fundamentos': 'Fundamentos 3 Anos (Radar Elder)',
   irpf: 'Imposto de Renda (IRPF)',
   settings: 'Configurações',
 };
@@ -185,6 +187,18 @@ export function ChatbotProvider({ children }: { children: React.ReactNode }) {
           'Quais ativos da minha carteira estão acima do preço teto?',
           'Compare WEGE3 e BBAS3 em valuation e dividendos',
           'Quais papéis têm maior margem de segurança por Graham?',
+        ];
+      case 'elder-triple-screen':
+        return [
+          'Quais ativos estão em ZONA DE VALOR (APORTAR) no Triple Screen?',
+          'Explique como combinar Tela 1 (Mensal) e Tela 2 (Semanal) do Alexander Elder',
+          'Quais papéis da planilha têm tendência de alta forte sem estarem esticados?',
+        ];
+      case 'elder-fundamentos':
+        return [
+          'Analise a evolução de Receita e Lucro dos últimos 3 anos do ativo selecionado',
+          'Quais empresas apresentam ROE consistente e Dív. Líq./EBITDA controlada?',
+          'Como interpretar o DY em empresas de crescimento vs pagadoras de dividendos?',
         ];
       case 'emergency':
         return [

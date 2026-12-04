@@ -24,6 +24,8 @@ import {
   AlertCircle,
   Info,
   Flame,
+  Activity,
+  FileBarChart2,
 } from 'lucide-react';
 import { AppPageId } from '../types';
 import { useUI } from '../contexts/UIContext';
@@ -45,6 +47,13 @@ const NAV_GROUPS: NavGroup[] = [
       { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
       { id: 'smart-aporte', label: 'Smart Aporte', icon: Target },
       { id: 'ai-advisor', label: 'Análise IA (Gemini)', icon: Sparkles },
+    ],
+  },
+  {
+    label: 'Radar Elder (Sheets)',
+    items: [
+      { id: 'elder-triple-screen', label: 'Triple Screen', icon: Activity },
+      { id: 'elder-fundamentos', label: 'Fundamentos 3 Anos', icon: FileBarChart2 },
     ],
   },
   {

@@ -20,6 +20,8 @@ import { SmartAportePage } from './pages/SmartAportePage';
 import { FundamentalsPage } from './pages/FundamentalsPage';
 import { IRPFPage } from './pages/IRPFPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { ElderTripleScreenPage } from './pages/ElderTripleScreenPage';
+import { ElderFundamentosPage } from './pages/ElderFundamentosPage';
 
 function ActivePageRouter() {
   const { activePage } = useUI();
@@ -47,6 +49,10 @@ function ActivePageRouter() {
       return <SmartAportePage />;
     case 'fundamentals':
       return <FundamentalsPage />;
+    case 'elder-triple-screen':
+      return <ElderTripleScreenPage />;
+    case 'elder-fundamentos':
+      return <ElderFundamentosPage />;
     case 'irpf':
       return <IRPFPage />;
     case 'settings':
