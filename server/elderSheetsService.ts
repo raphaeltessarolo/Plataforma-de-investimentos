@@ -267,6 +267,51 @@ export function parsePtBrNumber(raw: unknown): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
+/**
+ * Parses Elder Value Zone range strings such as:
+ * "17.55 a 20.05", "37.11 a 39.56", "R$ 24,50 – R$ 26,80", "US$ 120.50 - 135.80", "65.000,00 até 72.000,00".
+ * Returns { min, max } where max is the ceiling price of the Value Zone.
+ */
+export function parseZonaDeValorRange(raw: unknown): { min: number | null; max: number | null } {
+  const s = String(raw ?? '')
+    .trim()
+    .replace(/\u2212/g, '-');
+  if (!s || /n\/a/i.test(s) || /^(-|--|—|–)$/.test(s)) {
+    return { min: null, max: null };
+  }
+
+  // Primary split by common Portuguese/English range separators ("a", "até", "to", "–", "—", " - ")
+  const parts = s.split(/\s+(?:a|at[eé]|to)\s+|\s*[–—]\s*|\s+-\s+/i).map((p) => p.trim()).filter(Boolean);
+  if (parts.length >= 2) {
+    const parsed = parts
+      .map((p) => parsePtBrNumber(p))
+      .filter((n): n is number => n !== null && n > 0);
+    if (parsed.length >= 2) {
+      return {
+        min: Math.min(...parsed),
+        max: Math.max(...parsed),
+      };
+    }
+  }
+
+  // Fallback: extract numeric tokens directly (handles formats like "17.55-20.05" without spaces)
+  const matches = s.match(/\d[\d.,]*/g) || [];
+  const nums = matches
+    .map((m) => parsePtBrNumber(m))
+    .filter((n): n is number => n !== null && n > 0);
+
+  if (nums.length >= 2) {
+    return {
+      min: Math.min(...nums),
+      max: Math.max(...nums),
+    };
+  }
+  if (nums.length === 1) {
+    return { min: nums[0], max: nums[0] };
+  }
+  return { min: null, max: null };
+}
+
 function cell(row: string[], idx: number): string {
   return String(row[idx] ?? '').trim();
 }
@@ -364,6 +409,9 @@ export async function getElderRadarData(forceRefresh = false): Promise<ElderRada
     const pvpRaw = cell(r, 24);
     const marketCapRaw = cell(r, 25);
 
+    const zonaDeValorRaw = cell(r, 19);
+    const zonaRange = parseZonaDeValorRange(zonaDeValorRaw);
+
     rows.push({
       ticker,
       classe,
@@ -395,7 +443,9 @@ export async function getElderRadarData(forceRefresh = false): Promise<ElderRada
       estocLento: parsePtBrNumber(estocLentoRaw),
       estocLentoRaw,
       vereditoElder: cell(r, 18),
-      zonaDeValor: cell(r, 19),
+      zonaDeValor: zonaDeValorRaw,
+      zonaDeValorMin: zonaRange.min,
+      zonaDeValorMax: zonaRange.max,
       pl: parsePtBrNumber(plRaw),
       plRaw,
       lpa: parsePtBrNumber(lpaRaw),

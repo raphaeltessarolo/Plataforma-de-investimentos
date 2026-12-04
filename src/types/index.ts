@@ -98,6 +98,8 @@ export interface RebalanceTargets {
   suspendedWallets?: string[]; // "Category::WalletName"[] (subcarteiras com aporte suspenso)
   defaultAporte: number;
   onlyBelowCeiling: boolean;
+  autoSyncElderCeilings?: boolean;
+  blockElderProibido?: boolean;
 }
 
 export interface UserSettings {
@@ -383,6 +385,8 @@ export interface ElderRadarRow {
   estocLentoRaw: string;
   vereditoElder: string;
   zonaDeValor: string;
+  zonaDeValorMin: number | null;
+  zonaDeValorMax: number | null;
   pl: number | null;
   plRaw: string;
   lpa: number | null;

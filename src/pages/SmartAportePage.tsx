@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -15,14 +15,143 @@ import {
   Search,
   PauseCircle,
   PlayCircle,
+  Activity,
+  RefreshCw,
+  ShieldAlert,
+  X,
+  ArrowRight,
 } from 'lucide-react';
-import { Asset, AssetCategory, AssetCurrency, ConsolidatedPosition } from '../types';
+import {
+  Asset,
+  AssetCategory,
+  AssetCurrency,
+  ConsolidatedPosition,
+  ElderRadarResponse,
+  ElderRadarRow,
+} from '../types';
 import { usePortfolio } from '../contexts/PortfolioContext';
 import { useQuotes } from '../contexts/QuotesContext';
 import { useUI } from '../contexts/UIContext';
 import { useChatbot } from '../contexts/ChatbotContext';
 import { formatPercent } from '../utils/formatters';
 import { inferAssetSector } from '../utils/sectorCatalog';
+
+function normalizeTickerKey(raw: string): string {
+  return raw.trim().toUpperCase().replace(/\.SA$/, '');
+}
+
+function parseZonaRangeFallback(raw: string): { min: number | null; max: number | null } {
+  const s = String(raw || '')
+    .trim()
+    .replace(/\u2212/g, '-');
+  if (!s || /n\/a/i.test(s)) return { min: null, max: null };
+  const matches = s.match(/\d[\d.,]*/g) || [];
+  const nums = matches
+    .map((token) => {
+      let norm = token;
+      if (token.includes(',') && token.includes('.')) {
+        norm = token.lastIndexOf(',') > token.lastIndexOf('.') ? token.replace(/\./g, '').replace(',', '.') : token.replace(/,/g, '');
+      } else if (token.includes(',')) {
+        norm = (token.match(/,/g) || []).length > 1 ? token.replace(/,/g, '') : token.replace(',', '.');
+      } else if (token.includes('.')) {
+        const dots = (token.match(/\./g) || []).length;
+        norm = dots > 1 || /^\d{1,3}\.\d{3}$/.test(token) ? token.replace(/\./g, '') : token;
+      }
+      const v = Number(norm);
+      return Number.isFinite(v) && v > 0 ? v : null;
+    })
+    .filter((v): v is number => v !== null);
+  if (nums.length >= 2) return { min: Math.min(...nums), max: Math.max(...nums) };
+  if (nums.length === 1) return { min: nums[0], max: nums[0] };
+  return { min: null, max: null };
+}
+
+interface ResolvedElderCeiling {
+  ceiling: number;
+  min: number | null;
+  converted: boolean;
+  sourceCurrency: 'BRL' | 'USD';
+}
+
+function resolveElderCeilingForAsset(
+  asset: Asset,
+  elderRow: ElderRadarRow | undefined,
+  usdBrlRate: number
+): ResolvedElderCeiling | null {
+  if (!elderRow) return null;
+  const fallback =
+    elderRow.zonaDeValorMax && elderRow.zonaDeValorMax > 0
+      ? { min: elderRow.zonaDeValorMin ?? null, max: elderRow.zonaDeValorMax }
+      : parseZonaRangeFallback(elderRow.zonaDeValor);
+  if (!fallback.max || fallback.max <= 0) return null;
+
+  let ceiling = fallback.max;
+  let min = fallback.min;
+  let converted = false;
+
+  if (elderRow.moeda !== asset.currency && usdBrlRate > 0) {
+    if (elderRow.moeda === 'USD' && asset.currency === 'BRL') {
+      ceiling = ceiling * usdBrlRate;
+      min = min !== null ? min * usdBrlRate : null;
+      converted = true;
+    } else if (elderRow.moeda === 'BRL' && asset.currency === 'USD') {
+      ceiling = ceiling / usdBrlRate;
+      min = min !== null ? min / usdBrlRate : null;
+      converted = true;
+    }
+  }
+
+  return {
+    ceiling: Number(ceiling.toFixed(2)),
+    min: min !== null ? Number(min.toFixed(2)) : null,
+    converted,
+    sourceCurrency: elderRow.moeda,
+  };
+}
+
+function isElderTela1Proibido(row?: ElderRadarRow): boolean {
+  return Boolean(row && row.statusTela1.toUpperCase().includes('PROIBIDO'));
+}
+
+function getElderTela1BadgeStyle(statusTela1: string): {
+  label: string;
+  className: string;
+  isProibido: boolean;
+} {
+  const up = statusTela1.toUpperCase();
+  if (up.includes('PROIBIDO')) {
+    return {
+      label: 'Tela 1: PROIBIDO',
+      className: 'bg-red-100 text-red-800 border border-red-200',
+      isProibido: true,
+    };
+  }
+  if (up.includes('ATENTO')) {
+    return {
+      label: 'Tela 1: Atento',
+      className: 'bg-amber-100 text-amber-900 border border-amber-200',
+      isProibido: false,
+    };
+  }
+  if (up.includes('COMPRAR')) {
+    return {
+      label: 'Tela 1: Alta Forte',
+      className: 'bg-emerald-100 text-emerald-800 border border-emerald-200',
+      isProibido: false,
+    };
+  }
+  return {
+    label: statusTela1 || 'Tela 1',
+    className: 'bg-slate-100 text-slate-700 border border-slate-200',
+    isProibido: false,
+  };
+}
+
+function isElderZonaDeValorAportar(row?: ElderRadarRow): boolean {
+  if (!row) return false;
+  const up = row.vereditoElder.toUpperCase();
+  return up.includes('ZONA DE VALOR') && !up.includes('PRÓXIMO') && !up.includes('PROXIMO');
+}
 
 const CATEGORIES: AssetCategory[] = [
   'Ações',
@@ -87,7 +216,31 @@ export function SmartAportePage() {
   const targets = settings.targets;
   const [aporte, setAporte] = useState<number>(targets.defaultAporte || 5000);
   const [onlyBelowCeiling, setOnlyBelowCeiling] = useState<boolean>(Boolean(targets.onlyBelowCeiling));
+  const [autoSyncElderCeilings, setAutoSyncElderCeilings] = useState<boolean>(
+    Boolean(targets.autoSyncElderCeilings)
+  );
+  const [blockElderProibido, setBlockElderProibido] = useState<boolean>(
+    Boolean(targets.blockElderProibido)
+  );
   const [configTab, setConfigTab] = useState<'plan' | 'macro' | 'meso-micro'>('plan');
+
+  // Keep local toggles synced when Firestore settings load asynchronously
+  useEffect(() => {
+    setOnlyBelowCeiling(Boolean(targets.onlyBelowCeiling));
+    setAutoSyncElderCeilings(Boolean(targets.autoSyncElderCeilings));
+    setBlockElderProibido(Boolean(targets.blockElderProibido));
+  }, [targets.onlyBelowCeiling, targets.autoSyncElderCeilings, targets.blockElderProibido]);
+
+  // Elder Radar (Google Sheets) state
+  const [elderRows, setElderRows] = useState<ElderRadarRow[]>([]);
+  const [elderUpdatedAt, setElderUpdatedAt] = useState<string>('');
+  const [elderConfigured, setElderConfigured] = useState<boolean>(true);
+  const [elderLoading, setElderLoading] = useState<boolean>(false);
+  const [elderError, setElderError] = useState<string>('');
+  const [elderSyncModalOpen, setElderSyncModalOpen] = useState<boolean>(false);
+  const [elderSyncSelectedIds, setElderSyncSelectedIds] = useState<Record<string, boolean>>({});
+  const [elderSyncApplying, setElderSyncApplying] = useState<boolean>(false);
+  const lastAutoSyncSigRef = useRef<string>('');
 
   // Add new asset to Smart Aporte (Meso, Micro & Teto)
   const [newTicker, setNewTicker] = useState('');
@@ -178,6 +331,145 @@ export function SmartAportePage() {
     return result;
   }, [activePositions, activeIdSet, assets, targets, quotes, tesouroTitles]);
 
+  const elderByTicker = useMemo(() => {
+    const map = new Map<string, ElderRadarRow>();
+    for (const row of elderRows) {
+      map.set(normalizeTickerKey(row.ticker), row);
+    }
+    return map;
+  }, [elderRows]);
+
+  const fetchElderRadar = useCallback(async (forceRefresh = false): Promise<ElderRadarRow[]> => {
+    setElderLoading(true);
+    setElderError('');
+    try {
+      const url = forceRefresh ? '/api/elder/radar?refresh=true' : '/api/elder/radar';
+      const resp = await fetch(url);
+      const json: ElderRadarResponse = await resp.json();
+      if (!resp.ok || !json.configured) {
+        setElderConfigured(Boolean(json?.configured));
+        if (json?.error) setElderError(json.error);
+        return [];
+      }
+      setElderConfigured(true);
+      setElderRows(json.rows || []);
+      setElderUpdatedAt(json.metadata?.ultimaAtualizacao || '');
+      return json.rows || [];
+    } catch (err: any) {
+      setElderError(err?.message || 'Erro ao consultar Radar Elder.');
+      return [];
+    } finally {
+      setElderLoading(false);
+    }
+  }, []);
+
+  // Load Radar Elder automatically on page mount (uses 15-min backend cache)
+  useEffect(() => {
+    fetchElderRadar(false);
+  }, [fetchElderRadar]);
+
+  // Matched Smart Aporte assets vs Radar Elder Value Zone ceiling
+  const elderSyncPreviewRows = useMemo(() => {
+    return smartPositions
+      .map((pos) => {
+        const elderRow = elderByTicker.get(normalizeTickerKey(pos.asset.ticker));
+        if (!elderRow) return null;
+        const resolved = resolveElderCeilingForAsset(pos.asset, elderRow, effectiveExchangeRate);
+        const currentCeiling = targets.ceilingPrices[pos.asset.id] ?? pos.asset.ceilingPrice ?? 0;
+        const hasValidNewCeiling = Boolean(resolved && resolved.ceiling > 0);
+        const isDifferent = Boolean(
+          hasValidNewCeiling && resolved && Math.abs(resolved.ceiling - currentCeiling) >= 0.01
+        );
+        return {
+          asset: pos.asset,
+          elderRow,
+          resolved,
+          currentCeiling,
+          hasValidNewCeiling,
+          isDifferent,
+          isProibido: isElderTela1Proibido(elderRow),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .sort((a, b) => {
+        if (a.isDifferent !== b.isDifferent) return a.isDifferent ? -1 : 1;
+        return a.asset.ticker.localeCompare(b.asset.ticker);
+      });
+  }, [smartPositions, elderByTicker, effectiveExchangeRate, targets.ceilingPrices]);
+
+  // Auto-sync ceilings from Radar Elder when enabled
+  useEffect(() => {
+    if (!autoSyncElderCeilings || elderRows.length === 0 || smartPositions.length === 0) return;
+
+    const toUpdate = elderSyncPreviewRows.filter((r) => r.hasValidNewCeiling && r.isDifferent && r.resolved);
+    if (toUpdate.length === 0) return;
+
+    const sig = toUpdate.map((r) => `${r.asset.id}:${r.resolved!.ceiling}`).join('|');
+    if (lastAutoSyncSigRef.current === sig) return;
+    lastAutoSyncSigRef.current = sig;
+
+    const nextCeilings = { ...targets.ceilingPrices };
+    for (const item of toUpdate) {
+      nextCeilings[item.asset.id] = item.resolved!.ceiling;
+    }
+
+    updateSettings({
+      targets: { ...targets, ceilingPrices: nextCeilings },
+    }).then(() => {
+      notify(
+        `${toUpdate.length} preço(s) teto atualizado(s) automaticamente pela Zona de Valor do Radar Elder.`,
+        'success'
+      );
+    });
+  }, [autoSyncElderCeilings, elderRows.length, smartPositions.length, elderSyncPreviewRows, targets, updateSettings, notify]);
+
+  const handleOpenElderSyncModal = async () => {
+    const freshRows = await fetchElderRadar(true);
+    const freshMap = new Map<string, ElderRadarRow>();
+    for (const r of freshRows) {
+      freshMap.set(normalizeTickerKey(r.ticker), r);
+    }
+
+    const initialSelection: Record<string, boolean> = {};
+    for (const pos of smartPositions) {
+      const row = freshMap.get(normalizeTickerKey(pos.asset.ticker));
+      const resolved = resolveElderCeilingForAsset(pos.asset, row, effectiveExchangeRate);
+      const currentCeiling = targets.ceilingPrices[pos.asset.id] ?? pos.asset.ceilingPrice ?? 0;
+      if (resolved && resolved.ceiling > 0 && Math.abs(resolved.ceiling - currentCeiling) >= 0.01) {
+        initialSelection[pos.asset.id] = true;
+      }
+    }
+    setElderSyncSelectedIds(initialSelection);
+    setElderSyncModalOpen(true);
+  };
+
+  const handleApplySelectedElderCeilings = async () => {
+    const selectedRows = elderSyncPreviewRows.filter(
+      (r) => elderSyncSelectedIds[r.asset.id] && r.hasValidNewCeiling && r.resolved
+    );
+    if (selectedRows.length === 0) {
+      setElderSyncModalOpen(false);
+      return;
+    }
+    setElderSyncApplying(true);
+    try {
+      const nextCeilings = { ...targets.ceilingPrices };
+      for (const item of selectedRows) {
+        nextCeilings[item.asset.id] = item.resolved!.ceiling;
+      }
+      await updateSettings({
+        targets: { ...targets, ceilingPrices: nextCeilings },
+      });
+      notify(
+        `${selectedRows.length} preço(s) teto atualizado(s) a partir da Zona de Valor do Radar Elder.`,
+        'success'
+      );
+      setElderSyncModalOpen(false);
+    } finally {
+      setElderSyncApplying(false);
+    }
+  };
+
   // Assets in user's base (e.g. Watchlist / sold history) not yet in Smart Aporte
   const availableExistingAssets = useMemo(() => {
     const includedIds = new Set(smartPositions.map((p) => p.asset.id));
@@ -260,7 +552,13 @@ export function SmartAportePage() {
       const isAboveCeiling = Boolean(
         ceiling && ceiling > 0 && pos.currentPriceOriginal > 0 && pos.currentPriceOriginal > ceiling
       );
-      const eligibleForBuy = !(onlyBelowCeiling && isAboveCeiling);
+
+      const elderRow = elderByTicker.get(normalizeTickerKey(pos.asset.ticker));
+      const elderResolved = resolveElderCeilingForAsset(pos.asset, elderRow, effectiveExchangeRate);
+      const isElderProibido = isElderTela1Proibido(elderRow);
+      const isBlockedByElder = Boolean(blockElderProibido && isElderProibido);
+
+      const eligibleForBuy = !(onlyBelowCeiling && isAboveCeiling) && !isBlockedByElder;
 
       return {
         pos,
@@ -270,6 +568,10 @@ export function SmartAportePage() {
         deficitBRL: eligibleForBuy ? rawDeficitBRL : 0,
         ceiling,
         isAboveCeiling,
+        elderRow,
+        elderResolved,
+        isElderProibido,
+        isBlockedByElder,
         eligibleForBuy,
       };
     });
@@ -305,9 +607,30 @@ export function SmartAportePage() {
 
     const effectivePctByAsset = new Map(recommendations.map((r) => [r.pos.asset.id, r.effectiveTargetPct]));
     const aboveCeilingCount = items.filter((it) => it.isAboveCeiling).length;
+    const elderProibidoCount = items.filter((it) => it.isElderProibido).length;
+    const elderBlockedCount = items.filter((it) => it.isBlockedByElder).length;
 
-    return { macroRows, recommendations, aboveCeilingCount, effectivePctByAsset };
-  }, [smartPositions, summary, targets, aporte, onlyBelowCeiling, ignoredSet, suspendedCatSet, suspendedWalletSet, effectiveExchangeRate]);
+    return {
+      macroRows,
+      recommendations,
+      aboveCeilingCount,
+      elderProibidoCount,
+      elderBlockedCount,
+      effectivePctByAsset,
+    };
+  }, [
+    smartPositions,
+    summary,
+    targets,
+    aporte,
+    onlyBelowCeiling,
+    blockElderProibido,
+    elderByTicker,
+    ignoredSet,
+    suspendedCatSet,
+    suspendedWalletSet,
+    effectiveExchangeRate,
+  ]);
 
   useEffect(() => {
     const topRecs = plan.recommendations
@@ -820,63 +1143,167 @@ export function SmartAportePage() {
       </div>
 
       {/* Contribution Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
-        <div className="flex flex-wrap items-center gap-4">
-          <div>
-            <label className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              Valor do Novo Aporte (BRL)
-            </label>
-            <div className="mt-1 flex items-center gap-2">
-              <input
-                type="number"
-                step="100"
-                min="0"
-                value={aporte}
-                onChange={(e) => {
-                  const val = Number(e.target.value) || 0;
-                  setAporte(val);
-                  updateSettings({ targets: { ...targets, defaultAporte: val } });
-                }}
-                className="w-44 rounded-lg border border-slate-300 px-3 py-2 font-mono-num text-sm font-bold text-slate-900 focus:border-teal-600 focus:outline-none"
-              />
-              <div className="flex gap-1">
-                {[1500, 3000, 5000, 10000].map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => setAporte(preset)}
-                    className="rounded-md bg-slate-100 px-2 py-1 font-mono-num text-[11px] font-semibold text-slate-700 hover:bg-slate-200"
-                  >
-                    R$ {(preset / 1000).toFixed(preset % 1000 === 0 ? 0 : 1)}k
-                  </button>
-                ))}
+      <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-4">
+            <div>
+              <label className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                Valor do Novo Aporte (BRL)
+              </label>
+              <div className="mt-1 flex items-center gap-2">
+                <input
+                  type="number"
+                  step="100"
+                  min="0"
+                  value={aporte}
+                  onChange={(e) => {
+                    const val = Number(e.target.value) || 0;
+                    setAporte(val);
+                    updateSettings({ targets: { ...targets, defaultAporte: val } });
+                  }}
+                  className="w-44 rounded-lg border border-slate-300 px-3 py-2 font-mono-num text-sm font-bold text-slate-900 focus:border-teal-600 focus:outline-none"
+                />
+                <div className="flex gap-1">
+                  {[1500, 3000, 5000, 10000].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setAporte(preset)}
+                      className="rounded-md bg-slate-100 px-2 py-1 font-mono-num text-[11px] font-semibold text-slate-700 hover:bg-slate-200"
+                    >
+                      R$ {(preset / 1000).toFixed(preset % 1000 === 0 ? 0 : 1)}k
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
+
+            <label className="mt-4 inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700">
+              <input
+                type="checkbox"
+                checked={onlyBelowCeiling}
+                onChange={(e) => {
+                  setOnlyBelowCeiling(e.target.checked);
+                  updateSettings({ targets: { ...targets, onlyBelowCeiling: e.target.checked } });
+                }}
+                className="h-4 w-4 rounded border-slate-300 text-teal-600"
+              />
+              Apenas abaixo do Preço Teto
+            </label>
           </div>
 
-          <label className="mt-4 inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700">
-            <input
-              type="checkbox"
-              checked={onlyBelowCeiling}
-              onChange={(e) => {
-                setOnlyBelowCeiling(e.target.checked);
-                updateSettings({ targets: { ...targets, onlyBelowCeiling: e.target.checked } });
-              }}
-              className="h-4 w-4 rounded border-slate-300 text-teal-600"
-            />
-            Apenas abaixo do Preço Teto
-          </label>
+          <button
+            type="button"
+            onClick={runPreAporteAI}
+            disabled={aiLoading}
+            className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-60"
+          >
+            {aiLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4 text-teal-300" />}
+            Parecer de IA Pré-Aporte
+          </button>
         </div>
 
-        <button
-          type="button"
-          onClick={runPreAporteAI}
-          disabled={aiLoading}
-          className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-60"
-        >
-          {aiLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4 text-teal-300" />}
-          Parecer de IA Pré-Aporte
-        </button>
+        {/* Radar Elder Integration Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-teal-800">
+              <Activity className="h-3.5 w-3.5 text-teal-600" />
+              Integração Radar Elder
+            </span>
+            {elderUpdatedAt && (
+              <span className="rounded bg-slate-100 px-2 py-0.5 font-mono-num text-[10px] text-slate-600">
+                Planilha: {elderUpdatedAt}
+              </span>
+            )}
+            {elderSyncPreviewRows.length > 0 && (
+              <span className="rounded bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-teal-800">
+                {elderSyncPreviewRows.length} ativo(s) vinculados
+              </span>
+            )}
+            {plan.elderProibidoCount > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2 py-0.5 text-[10px] font-bold text-red-700">
+                <ShieldAlert className="h-3 w-3" />
+                {plan.elderProibidoCount} em Tela 1 PROIBIDO
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label
+              className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                blockElderProibido
+                  ? 'border-red-200 bg-red-50 text-red-800'
+                  : 'border-slate-200 bg-slate-50 text-slate-700'
+              }`}
+              title="Pula automaticamente ativos cuja Tela 1 (Mensal) no Radar Elder esteja em BAIXA (PROIBIDO COMPRAR)"
+            >
+              <input
+                type="checkbox"
+                checked={blockElderProibido}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setBlockElderProibido(checked);
+                  updateSettings({ targets: { ...targets, blockElderProibido: checked } });
+                  notify(
+                    checked
+                      ? 'Aportes em ativos com Tela 1 PROIBIDO (Elder) serão bloqueados automaticamente.'
+                      : 'Bloqueio automático da Tela 1 PROIBIDO (Elder) desativado.',
+                    'info'
+                  );
+                }}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-red-600"
+              />
+              Bloquear Tela 1 PROIBIDO
+            </label>
+
+            <label
+              className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                autoSyncElderCeilings
+                  ? 'border-teal-200 bg-teal-50 text-teal-900'
+                  : 'border-slate-200 bg-slate-50 text-slate-700'
+              }`}
+              title="Atualiza automaticamente os Preços Tetos pela Zona de Valor do Radar Elder ao abrir o Smart Aporte"
+            >
+              <input
+                type="checkbox"
+                checked={autoSyncElderCeilings}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setAutoSyncElderCeilings(checked);
+                  if (!checked) lastAutoSyncSigRef.current = '';
+                  updateSettings({ targets: { ...targets, autoSyncElderCeilings: checked } });
+                  notify(
+                    checked
+                      ? 'Auto-sincronização dos tetos com a Zona de Valor Elder ativada.'
+                      : 'Auto-sincronização dos tetos Elder desativada.',
+                    'info'
+                  );
+                }}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-teal-600"
+              />
+              Auto-sync Tetos Elder
+            </label>
+
+            <button
+              type="button"
+              onClick={handleOpenElderSyncModal}
+              disabled={elderLoading}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-teal-300 bg-teal-600 px-3 py-1.5 text-xs font-semibold text-white shadow-2xs hover:bg-teal-700 disabled:opacity-60"
+            >
+              {elderLoading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              Sincronizar Tetos (Elder)
+              {elderSyncPreviewRows.filter((r) => r.isDifferent).length > 0 && (
+                <span className="rounded-full bg-white/20 px-1.5 py-0.5 font-mono-num text-[10px] font-bold">
+                  {elderSyncPreviewRows.filter((r) => r.isDifferent).length}
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* Pre-Aporte AI Opinion */}
@@ -960,6 +1387,11 @@ export function SmartAportePage() {
                 <h2 className="text-sm font-bold text-slate-900">Ordens Sugeridas de Compra</h2>
                 <p className="text-xs text-slate-500">
                   Calculado proporcionalmente ao déficit de cada ativo (inclusive novos ativos planejados) frente à meta Macro × Meso × Micro
+                  {plan.elderBlockedCount > 0 && (
+                    <span className="ml-1.5 font-semibold text-red-700">
+                      · {plan.elderBlockedCount} ativo(s) bloqueado(s) pela Tela 1 PROIBIDO (Elder)
+                    </span>
+                  )}
                 </p>
               </div>
               <button
@@ -983,59 +1415,102 @@ export function SmartAportePage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {plan.recommendations.map((rec) => (
-                    <tr key={rec.pos.asset.id} className={rec.suggestedAmount > 0 ? 'bg-white hover:bg-teal-50/30' : 'bg-slate-50/50 text-slate-400'}>
-                      <td className="px-4 py-3">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="rounded bg-slate-900 px-2 py-0.5 font-mono-num text-[11px] font-bold text-white">
-                            {rec.pos.asset.ticker}
-                          </span>
-                          <span className="font-semibold text-slate-800">{rec.pos.asset.category}</span>
-                          <span className="text-[11px] text-slate-400">· {rec.walletName}</span>
-                          {rec.pos.isPlannedOnly && (
-                            <span className="rounded-full bg-teal-100 px-2 py-0.5 text-[10px] font-semibold text-teal-800">
-                              Novo ativo
+                  {plan.recommendations.map((rec) => {
+                    const tela1Badge = rec.elderRow ? getElderTela1BadgeStyle(rec.elderRow.statusTela1) : null;
+                    const isZonaValor = isElderZonaDeValorAportar(rec.elderRow);
+                    return (
+                      <tr
+                        key={rec.pos.asset.id}
+                        className={
+                          rec.isBlockedByElder
+                            ? 'bg-red-50/40 text-slate-500'
+                            : rec.suggestedAmount > 0
+                            ? 'bg-white hover:bg-teal-50/30'
+                            : 'bg-slate-50/50 text-slate-400'
+                        }
+                      >
+                        <td className="px-4 py-3">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded bg-slate-900 px-2 py-0.5 font-mono-num text-[11px] font-bold text-white">
+                              {rec.pos.asset.ticker}
                             </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-3 py-3 text-right font-mono-num">
-                        {formatPercent(rec.pos.weightPercent, 1)} →{' '}
-                        <span className="font-semibold text-slate-900">{formatPercent(rec.effectiveTargetPct, 1)}</span>
-                      </td>
-                      <td className="px-3 py-3 text-right font-mono-num">
-                        <div>
-                          {rec.pos.currentPriceOriginal > 0
-                            ? maskCurrency(rec.pos.currentPriceOriginal, rec.pos.asset.currency)
-                            : 'Sem cotação'}
-                        </div>
-                        {rec.ceiling ? (
-                          <div className={`inline-flex items-center gap-1 text-[10px] font-semibold ${rec.isAboveCeiling ? 'text-amber-700' : 'text-emerald-700'}`}>
-                            {rec.isAboveCeiling ? <AlertCircle className="h-3 w-3" /> : <CheckCircle2 className="h-3 w-3" />}
-                            Teto {maskCurrency(rec.ceiling, rec.pos.asset.currency)}
+                            <span className="font-semibold text-slate-800">{rec.pos.asset.category}</span>
+                            <span className="text-[11px] text-slate-400">· {rec.walletName}</span>
+                            {rec.pos.isPlannedOnly && (
+                              <span className="rounded-full bg-teal-100 px-2 py-0.5 text-[10px] font-semibold text-teal-800">
+                                Novo ativo
+                              </span>
+                            )}
+                            {tela1Badge && (
+                              <span
+                                title={`Radar Elder — Tela 1: ${rec.elderRow?.statusTela1 || ''} | Veredito: ${rec.elderRow?.vereditoElder || ''}`}
+                                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${tela1Badge.className}`}
+                              >
+                                {tela1Badge.isProibido && <ShieldAlert className="h-2.5 w-2.5" />}
+                                {tela1Badge.label}
+                              </span>
+                            )}
+                            {isZonaValor && (
+                              <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                                Zona de Valor
+                              </span>
+                            )}
                           </div>
-                        ) : (
-                          <div className="text-[10px] text-slate-400">Sem teto</div>
-                        )}
-                      </td>
-                      <td className="px-3 py-3 text-right font-mono-num font-bold text-teal-700">
-                        {rec.suggestedAmount > 1 ? maskCurrency(rec.suggestedAmount) : '—'}
-                      </td>
-                      <td className="px-3 py-3 text-right font-mono-num font-bold text-slate-900">
-                        {rec.suggestedShares > 0 ? `${rec.suggestedShares} un.` : '—'}
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => toggleIgnored(rec.pos.asset.id)}
-                          title="Suspender aportes neste ativo"
-                          className="rounded p-1.5 text-slate-400 hover:bg-amber-50 hover:text-amber-700"
-                        >
-                          <PauseCircle className="h-4 w-4" />
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                        <td className="px-3 py-3 text-right font-mono-num">
+                          {formatPercent(rec.pos.weightPercent, 1)} →{' '}
+                          <span className="font-semibold text-slate-900">{formatPercent(rec.effectiveTargetPct, 1)}</span>
+                        </td>
+                        <td className="px-3 py-3 text-right font-mono-num">
+                          <div>
+                            {rec.pos.currentPriceOriginal > 0
+                              ? maskCurrency(rec.pos.currentPriceOriginal, rec.pos.asset.currency)
+                              : 'Sem cotação'}
+                          </div>
+                          {rec.ceiling ? (
+                            <div className={`inline-flex items-center gap-1 text-[10px] font-semibold ${rec.isAboveCeiling ? 'text-amber-700' : 'text-emerald-700'}`}>
+                              {rec.isAboveCeiling ? <AlertCircle className="h-3 w-3" /> : <CheckCircle2 className="h-3 w-3" />}
+                              Teto {maskCurrency(rec.ceiling, rec.pos.asset.currency)}
+                            </div>
+                          ) : (
+                            <div className="text-[10px] text-slate-400">Sem teto</div>
+                          )}
+                          {rec.elderRow?.zonaDeValor && (
+                            <div
+                              className="text-[10px] text-slate-400"
+                              title={`Faixa Zona de Valor Elder (${rec.elderRow.moeda}): ${rec.elderRow.zonaDeValor}`}
+                            >
+                              Elder: {rec.elderRow.zonaDeValor}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-3 text-right font-mono-num font-bold text-teal-700">
+                          {rec.isBlockedByElder ? (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-100 px-2 py-0.5 font-sans text-[10px] font-bold text-red-800">
+                              <ShieldAlert className="h-3 w-3" /> Bloqueado (Elder)
+                            </span>
+                          ) : rec.suggestedAmount > 1 ? (
+                            maskCurrency(rec.suggestedAmount)
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                        <td className="px-3 py-3 text-right font-mono-num font-bold text-slate-900">
+                          {rec.isBlockedByElder ? '—' : rec.suggestedShares > 0 ? `${rec.suggestedShares} un.` : '—'}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => toggleIgnored(rec.pos.asset.id)}
+                            title="Suspender aportes neste ativo"
+                            className="rounded p-1.5 text-slate-400 hover:bg-amber-50 hover:text-amber-700"
+                          >
+                            <PauseCircle className="h-4 w-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                   {plan.recommendations.length === 0 && (
                     <tr>
                       <td colSpan={6} className="px-4 py-8 text-center text-xs text-slate-400">
@@ -1696,6 +2171,22 @@ export function SmartAportePage() {
                                   const isIgnored = ignoredSet.has(pos.asset.id);
                                   const isEffectivelySuspended = isIgnored || sub.isSectionSuspended;
                                   const effPct = plan.effectivePctByAsset.get(pos.asset.id) ?? 0;
+                                  const elderRow = elderByTicker.get(normalizeTickerKey(pos.asset.ticker));
+                                  const elderResolved = resolveElderCeilingForAsset(
+                                    pos.asset,
+                                    elderRow,
+                                    effectiveExchangeRate
+                                  );
+                                  const tela1Badge = elderRow
+                                    ? getElderTela1BadgeStyle(elderRow.statusTela1)
+                                    : null;
+                                  const currentCeilingVal =
+                                    targets.ceilingPrices[pos.asset.id] ?? pos.asset.ceilingPrice ?? 0;
+                                  const elderDiffers = Boolean(
+                                    elderResolved &&
+                                      elderResolved.ceiling > 0 &&
+                                      Math.abs(elderResolved.ceiling - currentCeilingVal) >= 0.01
+                                  );
 
                                   return (
                                     <tr
@@ -1725,6 +2216,15 @@ export function SmartAportePage() {
                                               Seção Suspensa
                                             </span>
                                           ) : null}
+                                          {tela1Badge && (
+                                            <span
+                                              title={`Radar Elder — Tela 1: ${elderRow?.statusTela1 || ''} | Veredito: ${elderRow?.vereditoElder || ''}`}
+                                              className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9px] font-bold ${tela1Badge.className}`}
+                                            >
+                                              {tela1Badge.isProibido && <ShieldAlert className="h-2.5 w-2.5" />}
+                                              {tela1Badge.label}
+                                            </span>
+                                          )}
                                         </div>
                                       </td>
                                       <td className="px-3 py-2.5">
@@ -1777,18 +2277,46 @@ export function SmartAportePage() {
                                           : '—'}
                                       </td>
                                       <td className="px-3 py-2.5 text-right">
-                                        <input
-                                          key={`ceil-${pos.asset.id}-${targets.ceilingPrices[pos.asset.id] ?? pos.asset.ceilingPrice ?? ''}`}
-                                          type="number"
-                                          step="0.01"
-                                          defaultValue={targets.ceilingPrices[pos.asset.id] ?? pos.asset.ceilingPrice ?? ''}
-                                          onBlur={(e) => {
-                                            const raw = e.target.value.trim();
-                                            handleUpdateCeiling(pos.asset.id, raw === '' ? 0 : Number(raw) || 0);
-                                          }}
-                                          placeholder="Opcional"
-                                          className="w-24 rounded border border-slate-300 px-2 py-1 text-right font-mono-num text-xs"
-                                        />
+                                        <div className="flex flex-col items-end gap-0.5">
+                                          <input
+                                            key={`ceil-${pos.asset.id}-${targets.ceilingPrices[pos.asset.id] ?? pos.asset.ceilingPrice ?? ''}`}
+                                            type="number"
+                                            step="0.01"
+                                            defaultValue={targets.ceilingPrices[pos.asset.id] ?? pos.asset.ceilingPrice ?? ''}
+                                            onBlur={(e) => {
+                                              const raw = e.target.value.trim();
+                                              handleUpdateCeiling(pos.asset.id, raw === '' ? 0 : Number(raw) || 0);
+                                            }}
+                                            placeholder="Opcional"
+                                            className="w-24 rounded border border-slate-300 px-2 py-1 text-right font-mono-num text-xs"
+                                          />
+                                          {elderResolved && (
+                                            <div className="flex items-center gap-1 text-[10px]">
+                                              <span
+                                                className="text-slate-400"
+                                                title={`Faixa Zona de Valor Elder (${elderRow?.moeda}): ${elderRow?.zonaDeValor}`}
+                                              >
+                                                Elder: {maskCurrency(elderResolved.ceiling, pos.asset.currency)}
+                                              </span>
+                                              {elderDiffers && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    handleUpdateCeiling(pos.asset.id, elderResolved.ceiling);
+                                                    notify(
+                                                      `Teto de ${pos.asset.ticker} atualizado para ${maskCurrency(elderResolved.ceiling, pos.asset.currency)} (Zona de Valor Elder).`,
+                                                      'success'
+                                                    );
+                                                  }}
+                                                  className="rounded bg-teal-50 px-1.5 py-0.5 font-semibold text-teal-700 hover:bg-teal-100"
+                                                  title="Aplicar teto da Zona de Valor Elder neste ativo"
+                                                >
+                                                  Aplicar
+                                                </button>
+                                              )}
+                                            </div>
+                                          )}
+                                        </div>
                                       </td>
                                       <td className="px-3 py-2.5 text-right">
                                         <div className="inline-flex items-center gap-1">
@@ -1841,6 +2369,234 @@ export function SmartAportePage() {
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Preview & Apply Elder Value Zone Ceilings */}
+      {elderSyncModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
+          onClick={() => !elderSyncApplying && setElderSyncModalOpen(false)}
+        >
+          <div
+            className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="flex items-start justify-between gap-4 border-b border-slate-200 bg-slate-50 px-6 py-4">
+              <div>
+                <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
+                  <Activity className="h-5 w-5 text-teal-600" />
+                  Sincronizar Preços Tetos — Zona de Valor (Radar Elder)
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Revise os tetos extraídos do limite superior da coluna <strong>Zona de Valor (Faixa)</strong> antes de aplicar no Smart Aporte.
+                  {elderUpdatedAt && (
+                    <span className="ml-1.5 font-mono-num text-slate-600">
+                      (Planilha: {elderUpdatedAt})
+                    </span>
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setElderSyncModalOpen(false)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              {!elderConfigured || elderError ? (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
+                  <div className="flex items-center gap-2 font-bold">
+                    <AlertTriangle className="h-4 w-4 text-amber-600" />
+                    Não foi possível carregar o Radar Elder
+                  </div>
+                  <p className="mt-1">{elderError || 'Verifique a configuração do Google Sheets no Render.'}</p>
+                </div>
+              ) : elderSyncPreviewRows.length === 0 ? (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-8 text-center text-xs text-slate-500">
+                  Nenhum ativo do Smart Aporte foi encontrado na aba <strong>Radar_Elder</strong> da planilha.
+                  Ativos que não estão na planilha (como Renda Fixa ou Tesouro Direto) permanecem intactos.
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="text-slate-600">
+                      <strong>{elderSyncPreviewRows.length}</strong> ativo(s) encontrado(s) no Radar Elder ·{' '}
+                      <strong className="text-teal-700">
+                        {elderSyncPreviewRows.filter((r) => r.isDifferent).length}
+                      </strong>{' '}
+                      com alteração de preço teto.
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next: Record<string, boolean> = {};
+                          for (const r of elderSyncPreviewRows) {
+                            if (r.hasValidNewCeiling && r.isDifferent) next[r.asset.id] = true;
+                          }
+                          setElderSyncSelectedIds(next);
+                        }}
+                        className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        Selecionar alterados
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setElderSyncSelectedIds({})}
+                        className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        Limpar seleção
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto rounded-xl border border-slate-200">
+                    <table className="w-full text-left text-xs tabular-nums">
+                      <thead className="border-b border-slate-200 bg-slate-50 text-[10px] uppercase text-slate-500">
+                        <tr>
+                          <th className="w-10 px-3 py-2.5 text-center">Aplicar</th>
+                          <th className="px-3 py-2.5">Ativo</th>
+                          <th className="px-3 py-2.5">Faixa Zona de Valor</th>
+                          <th className="px-3 py-2.5 text-right">Teto Atual → Novo Teto</th>
+                          <th className="px-3 py-2.5">Status Tela 1 (Mensal)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {elderSyncPreviewRows.map((row) => {
+                          const badge = getElderTela1BadgeStyle(row.elderRow.statusTela1);
+                          const checked = Boolean(elderSyncSelectedIds[row.asset.id]);
+                          return (
+                            <tr
+                              key={row.asset.id}
+                              className={
+                                !row.hasValidNewCeiling
+                                  ? 'bg-slate-50/70 text-slate-400'
+                                  : checked
+                                  ? 'bg-teal-50/35'
+                                  : 'bg-white hover:bg-slate-50/60'
+                              }
+                            >
+                              <td className="px-3 py-2.5 text-center">
+                                <input
+                                  type="checkbox"
+                                  disabled={!row.hasValidNewCeiling}
+                                  checked={checked}
+                                  onChange={(e) =>
+                                    setElderSyncSelectedIds((prev) => ({
+                                      ...prev,
+                                      [row.asset.id]: e.target.checked,
+                                    }))
+                                  }
+                                  className="h-4 w-4 rounded border-slate-300 text-teal-600 disabled:opacity-40"
+                                />
+                              </td>
+                              <td className="px-3 py-2.5">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono-num text-[11px] font-bold text-white">
+                                    {row.asset.ticker}
+                                  </span>
+                                  <span className="text-[11px] text-slate-500">{row.asset.currency}</span>
+                                </div>
+                              </td>
+                              <td className="px-3 py-2.5 font-mono-num text-slate-700">
+                                {row.elderRow.zonaDeValor || '—'}
+                                {row.resolved?.converted && (
+                                  <span className="ml-1.5 rounded bg-sky-100 px-1.5 py-0.5 font-sans text-[9px] font-semibold text-sky-800">
+                                    Convertido {row.resolved.sourceCurrency}→{row.asset.currency}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono-num">
+                                {row.hasValidNewCeiling && row.resolved ? (
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <span className="text-slate-500">
+                                      {row.currentCeiling > 0
+                                        ? maskCurrency(row.currentCeiling, row.asset.currency)
+                                        : 'Sem teto'}
+                                    </span>
+                                    <ArrowRight className="h-3 w-3 text-slate-400" />
+                                    <span
+                                      className={`font-bold ${
+                                        row.isDifferent ? 'text-teal-700' : 'text-slate-500'
+                                      }`}
+                                    >
+                                      {maskCurrency(row.resolved.ceiling, row.asset.currency)}
+                                    </span>
+                                    {!row.isDifferent && (
+                                      <span className="rounded bg-slate-100 px-1.5 py-0.5 font-sans text-[9px] text-slate-500">
+                                        Igual
+                                      </span>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span className="font-sans text-[11px] text-slate-400">
+                                    Sem faixa numérica (mantido)
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-3 py-2.5">
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${badge.className}`}
+                                >
+                                  {badge.isProibido && <ShieldAlert className="h-3 w-3" />}
+                                  {badge.label}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Footer */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-6 py-3.5">
+              <div className="text-[11px] text-slate-500">
+                Ativos fora da planilha (Renda Fixa, Tesouro, Reserva) nunca são alterados.
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setElderSyncModalOpen(false)}
+                  disabled={elderSyncApplying}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleApplySelectedElderCeilings}
+                  disabled={
+                    elderSyncApplying ||
+                    elderSyncPreviewRows.filter((r) => elderSyncSelectedIds[r.asset.id] && r.hasValidNewCeiling)
+                      .length === 0
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50"
+                >
+                  {elderSyncApplying ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  )}
+                  Aplicar{' '}
+                  {
+                    elderSyncPreviewRows.filter((r) => elderSyncSelectedIds[r.asset.id] && r.hasValidNewCeiling)
+                      .length
+                  }{' '}
+                  Preço(s) Teto
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
