@@ -48,19 +48,19 @@ export function QuotesProvider({ children }: { children: React.ReactNode }) {
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
   const [status, setStatus] = useState<'live' | 'cached' | 'syncing' | 'error'>('cached');
 
-  // Hydrate from 10-min TTL localStorage cache on mount
+  // Hydrate last known quotes/FX immediately from localStorage (prevents flashing R$ 5.75 / R$ 0,00 on mobile wake-up)
   useEffect(() => {
     try {
       const raw = localStorage.getItem(CACHE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (Date.now() - parsed.ts < CACHE_TTL_MS) {
-          if (parsed.quotes) setQuotes(parsed.quotes);
-          if (parsed.usdBrl) setUsdBrl(parsed.usdBrl);
-          if (parsed.fixedIncomeRates) setFixedIncomeRates(parsed.fixedIncomeRates);
-          if (parsed.tesouroTitles) setTesouroTitles(parsed.tesouroTitles);
+        if (parsed.quotes) setQuotes(parsed.quotes);
+        if (parsed.usdBrl) setUsdBrl(parsed.usdBrl);
+        if (parsed.fixedIncomeRates) setFixedIncomeRates(parsed.fixedIncomeRates);
+        if (parsed.tesouroTitles) setTesouroTitles(parsed.tesouroTitles);
+        if (parsed.ts) {
           setLastUpdated(new Date(parsed.ts).toISOString());
-          setStatus('cached');
+          setStatus(Date.now() - parsed.ts < CACHE_TTL_MS ? 'cached' : 'syncing');
         }
       }
     } catch {

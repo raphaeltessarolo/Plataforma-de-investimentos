@@ -21,6 +21,8 @@ import {
   Globe,
   ShieldCheck,
   Building2,
+  Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { PerformancePeriod } from '../types';
 import { usePortfolio } from '../contexts/PortfolioContext';
@@ -40,7 +42,17 @@ const CATEGORY_COLORS: Record<string, string> = {
 };
 
 export function DashboardPage() {
-  const { assets, transactions, dividends, brokers, activePositions, summary, effectiveExchangeRate } = usePortfolio();
+  const {
+    loading,
+    reloadPortfolio,
+    assets,
+    transactions,
+    dividends,
+    brokers,
+    activePositions,
+    summary,
+    effectiveExchangeRate,
+  } = usePortfolio();
   const { maskCurrency, hideValues, setActivePage } = useUI();
   const { registerScreenContext } = useChatbot();
 
@@ -119,6 +131,21 @@ export function DashboardPage() {
 
   return (
     <div className="space-y-6">
+      {loading && assets.length === 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-200 bg-teal-50/80 px-4 py-3 text-xs text-teal-900">
+          <div className="flex items-center gap-2 font-semibold">
+            <Loader2 className="h-4 w-4 animate-spin text-teal-600" />
+            Sincronizando sua carteira no Cloud Firestore...
+          </div>
+          <button
+            type="button"
+            onClick={reloadPortfolio}
+            className="inline-flex items-center gap-1 rounded-lg border border-teal-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-teal-800 hover:bg-teal-100"
+          >
+            <RefreshCw className="h-3 w-3" /> Recarregar agora
+          </button>
+        </div>
+      )}
       {/* Header & Controls */}
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>

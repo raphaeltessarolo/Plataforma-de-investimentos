@@ -291,9 +291,11 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
 
   const initialQuotesLoaded = useRef(false);
+  const lastLoadSuccessAtRef = useRef<number>(0);
   const useFirestore = Boolean(isFirebaseEnabled && db && user && !user.isDemo);
 
   const storageKey = `${LOCAL_STORE_PREFIX}${user?.uid || 'anon'}`;
+  const firestoreCacheKey = `investdash_fs_cache_v1_${user?.uid || 'anon'}`;
 
   const saveLocalSnapshot = useCallback(
     (snap: {
@@ -316,7 +318,32 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
     [storageKey, useFirestore]
   );
 
-  // Load portfolio data (Firestore or LocalStorage seeded with Demo data)
+  // Auto-recover when iOS/mobile PWA wakes up from background or regains network
+  useEffect(() => {
+    if (!useFirestore || !user) return;
+    const handleResume = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      const stale = Date.now() - lastLoadSuccessAtRef.current > 2 * 60 * 1000;
+      if (assets.length === 0 || stale) {
+        setReloadTick((t) => t + 1);
+      }
+    };
+    const handlePageShow = (e: PageTransitionEvent) => {
+      if (e.persisted || assets.length === 0) {
+        setReloadTick((t) => t + 1);
+      }
+    };
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('online', handleResume);
+    window.addEventListener('pageshow', handlePageShow);
+    return () => {
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('online', handleResume);
+      window.removeEventListener('pageshow', handlePageShow);
+    };
+  }, [useFirestore, user, assets.length]);
+
+  // Load portfolio data (Firestore with instant local read-through cache, or Demo LocalStorage)
   useEffect(() => {
     if (!user) {
       setLoading(false);
@@ -326,54 +353,127 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
     let cancelled = false;
     initialQuotesLoaded.current = false;
 
+    // Hydrate last verified Firestore snapshot immediately so mobile PWA never flashes R$ 0,00
+    let hydratedFromCache = false;
+    if (useFirestore) {
+      try {
+        const rawCache = localStorage.getItem(firestoreCacheKey);
+        if (rawCache) {
+          const cached = JSON.parse(rawCache);
+          if (cached && (Array.isArray(cached.assets) || Array.isArray(cached.transactions))) {
+            setAssets(cached.assets || []);
+            setTransactions(cached.transactions || []);
+            setBrokers(cached.brokers || []);
+            setDividends(cached.dividends || []);
+            setEmergencyExpenses(cached.emergencyExpenses || []);
+            setPlannedIncomes(cached.plannedIncomes || []);
+            setFundamentalsWatchlist(cached.fundamentalsWatchlist || []);
+            if (cached.settings) {
+              setSettings({
+                ...DEFAULT_SETTINGS,
+                ...cached.settings,
+                targets: {
+                  ...DEFAULT_SETTINGS.targets,
+                  ...(cached.settings.targets || {}),
+                },
+              });
+            }
+            hydratedFromCache = Boolean((cached.assets || []).length > 0 || (cached.transactions || []).length > 0);
+          }
+        }
+      } catch {
+        // ignore corrupted cache
+      }
+    }
+
+    const withTimeout = <T,>(promise: Promise<T>, ms = 15000): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('timeout')), ms);
+        promise
+          .then((v) => {
+            clearTimeout(timer);
+            resolve(v);
+          })
+          .catch((e) => {
+            clearTimeout(timer);
+            reject(e);
+          });
+      });
+
     const load = async () => {
       setLoading(true);
       setFirestoreError(null);
       try {
         if (useFirestore && db) {
           const userCol = (name: string) => collection(db!, 'users', user.uid, name);
-          const deniedCols: string[] = [];
-          const otherErrors: string[] = [];
 
-          const safeGetDocs = async (colName: string) => {
-            try {
-              return await getDocs(userCol(colName));
-            } catch (err: any) {
-              const code = String(err?.code || '');
-              if (code.includes('permission-denied')) {
-                deniedCols.push(colName);
-              } else {
-                otherErrors.push(`${colName}: ${err?.message || code}`);
+          const fetchAllFromFirestore = async () => {
+            const deniedCols: string[] = [];
+            const otherErrors: string[] = [];
+
+            const safeGetDocs = async (colName: string) => {
+              try {
+                return await withTimeout(getDocs(userCol(colName)), 15000);
+              } catch (err: any) {
+                const code = String(err?.code || '');
+                if (code.includes('permission-denied')) {
+                  deniedCols.push(colName);
+                } else {
+                  otherErrors.push(`${colName}: ${err?.message || code}`);
+                }
+                return null;
               }
-              return null;
-            }
+            };
+
+            const safeGetSettingsGeneral = async () => {
+              try {
+                const snap = await withTimeout(getDoc(doc(db!, 'users', user.uid, 'settings', 'general')), 15000);
+                return snap.exists() ? snap.data() : null;
+              } catch (err: any) {
+                const code = String(err?.code || '');
+                if (code.includes('permission-denied')) {
+                  deniedCols.push('settings/general');
+                } else {
+                  otherErrors.push(`settings/general: ${err?.message || code}`);
+                }
+                return null;
+              }
+            };
+
+            const [aSnap, tSnap, bSnap, dSnap, eSnap, iSnap, fSnap, generalSettings] = await Promise.all([
+              safeGetDocs('assets'),
+              safeGetDocs('transactions'),
+              safeGetDocs('brokers'),
+              safeGetDocs('dividends'),
+              safeGetDocs('emergency_expenses'),
+              safeGetDocs('planned_incomes'),
+              safeGetDocs('fundamentals'),
+              safeGetSettingsGeneral(),
+            ]);
+
+            return { aSnap, tSnap, bSnap, dSnap, eSnap, iSnap, fSnap, generalSettings, deniedCols, otherErrors };
           };
 
-          const safeGetSettingsGeneral = async () => {
-            try {
-              const snap = await getDoc(doc(db!, 'users', user.uid, 'settings', 'general'));
-              return snap.exists() ? snap.data() : null;
-            } catch (err: any) {
-              const code = String(err?.code || '');
-              if (code.includes('permission-denied')) {
-                deniedCols.push('settings/general');
-              } else {
-                otherErrors.push(`settings/general: ${err?.message || code}`);
-              }
-              return null;
+          let result = await fetchAllFromFirestore();
+          // Automatic retry once if mobile wake-up caused transient timeout/network error on both core collections
+          if (!cancelled && !result.aSnap && !result.tSnap && result.deniedCols.length === 0 && result.otherErrors.length > 0) {
+            await new Promise((r) => setTimeout(r, 1500));
+            if (!cancelled) {
+              result = await fetchAllFromFirestore();
             }
-          };
+          }
 
-          const [aSnap, tSnap, bSnap, dSnap, eSnap, iSnap, fSnap, generalSettings] = await Promise.all([
-            safeGetDocs('assets'),
-            safeGetDocs('transactions'),
-            safeGetDocs('brokers'),
-            safeGetDocs('dividends'),
-            safeGetDocs('emergency_expenses'),
-            safeGetDocs('planned_incomes'),
-            safeGetDocs('fundamentals'),
-            safeGetSettingsGeneral(),
-          ]);
+          const { aSnap, tSnap, bSnap, dSnap, eSnap, iSnap, fSnap, generalSettings, deniedCols, otherErrors } = result;
+
+          // Safety guard: never wipe valid cached portfolio with empty state on transient network failure
+          if (!aSnap && !tSnap && otherErrors.length > 0 && hydratedFromCache) {
+            if (!cancelled) {
+              setFirestoreError(
+                `Conexão instável com o Cloud Firestore (${otherErrors[0]}). Exibindo último snapshot salvo; toque em Recarregar para tentar novamente.`
+              );
+            }
+            return;
+          }
 
           const parsedAssets = aSnap ? aSnap.docs.map((d) => normalizeAssetDoc(d.id, d.data())) : [];
           const loadedAssets: Asset[] = parsedAssets.map((p) => p.asset);
@@ -471,7 +571,7 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
           let loadedSettingsData: any = generalSettings;
           if (!loadedSettingsData && !deniedCols.includes('settings/general')) {
             try {
-              const allSettings = await getDocs(userCol('settings'));
+              const allSettings = await withTimeout(getDocs(userCol('settings')), 10000);
               if (!allSettings.empty) loadedSettingsData = allSettings.docs[0].data();
             } catch {
               // ignore if list permission is restricted on settings
@@ -482,6 +582,16 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
 
           const sampleAssetKeys = aSnap && !aSnap.empty ? Object.keys(aSnap.docs[0].data()) : [];
           const sampleTxKeys = tSnap && !tSnap.empty ? Object.keys(tSnap.docs[0].data()) : [];
+          const mergedSettings: UserSettings = loadedSettingsData
+            ? {
+                ...DEFAULT_SETTINGS,
+                ...loadedSettingsData,
+                targets: {
+                  ...DEFAULT_SETTINGS.targets,
+                  ...(loadedSettingsData.targets || {}),
+                },
+              }
+            : DEFAULT_SETTINGS;
 
           if (!cancelled) {
             setAssets(consolidated.assets);
@@ -491,18 +601,7 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
             setEmergencyExpenses(loadedExp);
             setPlannedIncomes(loadedInc);
             setFundamentalsWatchlist(loadedFund);
-            setSettings(
-              loadedSettingsData
-                ? {
-                    ...DEFAULT_SETTINGS,
-                    ...loadedSettingsData,
-                    targets: {
-                      ...DEFAULT_SETTINGS.targets,
-                      ...(loadedSettingsData.targets || {}),
-                    },
-                  }
-                : DEFAULT_SETTINGS
-            );
+            setSettings(mergedSettings);
             setSyncStats({
               source: 'firestore',
               assets: consolidated.assets.length,
@@ -517,6 +616,29 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
               sampleTxKeys,
               lastLoadedAt: new Date().toISOString(),
             });
+
+            if (deniedCols.length === 0 && otherErrors.length === 0) {
+              lastLoadSuccessAtRef.current = Date.now();
+              // Save read-through local snapshot for instant next mobile PWA launch
+              try {
+                localStorage.setItem(
+                  firestoreCacheKey,
+                  JSON.stringify({
+                    ts: Date.now(),
+                    assets: consolidated.assets,
+                    transactions: consolidated.transactions,
+                    brokers: loadedBrokers,
+                    dividends: consolidated.dividends,
+                    emergencyExpenses: loadedExp,
+                    plannedIncomes: loadedInc,
+                    fundamentalsWatchlist: loadedFund,
+                    settings: mergedSettings,
+                  })
+                );
+              } catch {
+                // ignore quota errors
+              }
+            }
 
             if (deniedCols.length > 0) {
               setFirestoreError(
@@ -588,7 +710,7 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [user, useFirestore, storageKey, reloadTick]);
+  }, [user, useFirestore, storageKey, firestoreCacheKey, reloadTick]);
 
   // Persist local changes when in Demo/Local mode
   useEffect(() => {

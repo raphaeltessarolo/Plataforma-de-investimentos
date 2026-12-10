@@ -138,10 +138,19 @@ async function applyFirebaseConfig(cfg: FirebaseClientConfig, source: FirebaseCo
   auth = getAuth(app);
 
   const dbId = cfg.firestoreDatabaseId?.trim();
+  const isIOSOrStandalone =
+    typeof navigator !== 'undefined' &&
+    (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (typeof window !== 'undefined' &&
+        (window.matchMedia?.('(display-mode: standalone)').matches || (navigator as any).standalone === true)));
+  const firestoreSettings = isIOSOrStandalone
+    ? { experimentalForceLongPolling: true }
+    : { experimentalAutoDetectLongPolling: true };
+
   db =
     dbId && dbId !== '(default)'
-      ? initializeFirestore(app, { experimentalAutoDetectLongPolling: true }, dbId)
-      : initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
+      ? initializeFirestore(app, firestoreSettings, dbId)
+      : initializeFirestore(app, firestoreSettings);
 
   googleProvider = new GoogleAuthProvider();
   googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -151,13 +160,29 @@ async function applyFirebaseConfig(cfg: FirebaseClientConfig, source: FirebaseCo
   firebaseConfigSource = source;
 }
 
+const SERVER_FIREBASE_CACHE_KEY = 'investdash_firebase_server_cache_v1';
+
+function readCachedServerFirebaseConfig(): FirebaseClientConfig | null {
+  try {
+    const raw = localStorage.getItem(SERVER_FIREBASE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed?.apiKey && parsed?.authDomain && parsed?.projectId) {
+      return parsed as FirebaseClientConfig;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 let initPromise: Promise<boolean> | null = null;
 
 /**
  * Inicializa Firebase priorizando:
  * 1. Variáveis de build (VITE_FIREBASE_*)
  * 2. Endpoint runtime do backend (/api/config/firebase — Render / firebase-applet-config.json)
- * 3. Configuração salva no navegador pelo usuário (modal "Conectar meu Firebase")
+ * 3. Configuração salva no navegador pelo usuário ou cache do último boot do servidor
  */
 export function ensureFirebaseInitialized(forceReload = false): Promise<boolean> {
   if (initPromise && !forceReload) return initPromise;
@@ -169,22 +194,42 @@ export function ensureFirebaseInitialized(forceReload = false): Promise<boolean>
       return true;
     }
 
+    const localCfg = readLocalFirebaseConfig();
+    const cachedServerCfg = readCachedServerFirebaseConfig();
+
     try {
-      const resp = await fetch('/api/config/firebase', { cache: 'no-store' });
+      const controller = new AbortController();
+      // If we already have a cached config, don't wait 30s for Render cold-start before booting Firebase
+      const timeoutMs = localCfg || cachedServerCfg ? 3500 : 12000;
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const resp = await fetch('/api/config/firebase', {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
       if (resp.ok) {
         const json = await resp.json();
         if (json?.configured && json?.config) {
+          try {
+            localStorage.setItem(SERVER_FIREBASE_CACHE_KEY, JSON.stringify(json.config));
+          } catch {
+            // ignore
+          }
           await applyFirebaseConfig(json.config as FirebaseClientConfig, 'server');
           return true;
         }
       }
     } catch {
-      // fallback to local config
+      // fallback to cached server or local config
     }
 
-    const localCfg = readLocalFirebaseConfig();
     if (localCfg) {
       await applyFirebaseConfig(localCfg, 'local');
+      return true;
+    }
+
+    if (cachedServerCfg) {
+      await applyFirebaseConfig(cachedServerCfg, 'server');
       return true;
     }
 
