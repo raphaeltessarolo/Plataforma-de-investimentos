@@ -363,53 +363,115 @@ export async function getElderRadarData(forceRefresh = false): Promise<ElderRada
     return { ...cachedRadar.data, cached: true };
   }
 
-  const { values, source } = await fetchSheetValues('Radar_Elder', 'A1:AA');
+  const { values, source } = await fetchSheetValues('Radar_Elder', 'A1:AZ');
 
-  // Row 2 (index 1): B2 = ultimaAtualizacao, D2 = selicMeta
+  // Row 2 (index 1): B2 = ultimaAtualizacao, D2 = selicMeta (also scan row 2 dynamically if shifted)
   const metaRow = values[1] || [];
-  const ultimaAtualizacao = cell(metaRow, 1);
-  const selicMetaRaw = cell(metaRow, 3);
+  let ultimaAtualizacao = cell(metaRow, 1);
+  let selicMetaRaw = cell(metaRow, 3);
+  for (let c = 0; c < metaRow.length - 1; c++) {
+    const label = cell(metaRow, c)
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    if (label.includes('ultima atualizacao')) {
+      ultimaAtualizacao = cell(metaRow, c + 1) || ultimaAtualizacao;
+    } else if (label.includes('selic')) {
+      selicMetaRaw = cell(metaRow, c + 1) || selicMetaRaw;
+    }
+  }
   const selicMeta = parsePtBrNumber(selicMetaRaw);
 
+  const normalizeHeader = (s: string) =>
+    s
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim();
+
   // Locate header row (normally Row 4 = index 3, with "Ticker" in col A)
+  let headerRowIndex = 3;
   let dataStartIndex = 4;
-  for (let i = 0; i < Math.min(values.length, 8); i++) {
-    const first = cell(values[i] || [], 0).toLowerCase();
-    if (first === 'ticker') {
+  for (let i = 0; i < Math.min(values.length, 10); i++) {
+    const row = values[i] || [];
+    const normalizedCells = row.map((v) => normalizeHeader(String(v ?? '')));
+    const tickerCol = normalizedCells.findIndex((h) => h === 'ticker' || h === 'ativo');
+    if (tickerCol >= 0 && (normalizedCells.some((h) => h.includes('tela 1') || h.includes('veredito') || h.includes('preco')) || tickerCol === 0)) {
+      headerRowIndex = i;
       dataStartIndex = i + 1;
       break;
     }
   }
 
+  const headerNorm = (values[headerRowIndex] || []).map((v) => normalizeHeader(String(v ?? '')));
+  const findCol = (matchers: Array<(h: string) => boolean>, fallbackIdx: number): number => {
+    for (const fn of matchers) {
+      const idx = headerNorm.findIndex(fn);
+      if (idx >= 0) return idx;
+    }
+    return fallbackIdx;
+  };
+
+  const col = {
+    ticker: findCol([(h) => h === 'ticker', (h) => h.startsWith('ticker')], 0),
+    classe: findCol([(h) => h === 'classe', (h) => h.includes('classe')], 1),
+    precoAtual: findCol([(h) => h === 'preco atual', (h) => h.includes('preco atual'), (h) => h === 'preco'], 2),
+    moeda: findCol([(h) => h === 'moeda', (h) => h.includes('moeda')], 3),
+    dataRef: findCol([(h) => h.includes('data ref'), (h) => h === 'data'], 4),
+    mme26M: findCol([(h) => h === 'mme 26m', (h) => h.includes('mme 26m') && !h.includes('incl')], 5),
+    inclMme26M: findCol([(h) => h.includes('incl') && h.includes('mme 26m')], 6),
+    macdHistM: findCol([(h) => h.includes('macd hist')], 7),
+    inclMacdM: findCol([(h) => h.includes('incl') && h.includes('macd')], 8),
+    statusTela1: findCol([(h) => h.includes('status tela 1'), (h) => h.includes('tela 1')], 9),
+    mme26S: findCol([(h) => h === 'mme 26s', (h) => h.includes('mme 26s') && !h.includes('dist')], 10),
+    distMme26S: findCol([(h) => h.includes('dist') && h.includes('mme 26s')], 11),
+    canalSupS: findCol([(h) => h.includes('canal sup')], 12),
+    canalInfS: findCol([(h) => h.includes('canal inf')], 13),
+    coefCanal: findCol([(h) => h.includes('coef') && h.includes('canal')], 14),
+    indiceForca2S: findCol([(h) => h.includes('indice forca'), (h) => h.includes('forca (2s)')], 15),
+    poderUrsos13S: findCol([(h) => h.includes('poder ursos'), (h) => h.includes('ursos')], 16),
+    estocLento: findCol([(h) => h.includes('estoc')], 17),
+    vereditoElder: findCol([(h) => h.includes('veredito')], 18),
+    zonaDeValor: findCol([(h) => h.includes('zona de valor')], 19),
+    pl: findCol([(h) => h.startsWith('p/l'), (h) => h === 'pl'], 20),
+    lpa: findCol([(h) => h.startsWith('lpa')], 21),
+    roe: findCol([(h) => h === 'roe', (h) => h.startsWith('roe')], 22),
+    margemLiquida: findCol([(h) => h.includes('margem liq')], 23),
+    pvp: findCol([(h) => h.startsWith('p/vp'), (h) => h === 'pvp'], 24),
+    marketCap: findCol([(h) => h.includes('market cap'), (h) => h.includes('valor de mercado')], 25),
+    fonteFundamentos: findCol([(h) => h.includes('fonte fundamentos'), (h) => h.includes('fonte')], 26),
+  };
+
   const rows: ElderRadarRow[] = [];
   for (let i = dataStartIndex; i < values.length; i++) {
     const r = values[i] || [];
-    const ticker = cell(r, 0).toUpperCase();
+    const ticker = cell(r, col.ticker).toUpperCase();
     if (!ticker || ticker === 'TICKER') continue;
 
-    const classe = cell(r, 1).toUpperCase();
-    const precoAtualRaw = cell(r, 2);
-    const moedaRaw = cell(r, 3).toUpperCase();
-    const moeda: 'BRL' | 'USD' = moedaRaw === 'USD' || classe === 'STOCK_EUA' ? 'USD' : 'BRL';
+    const classe = cell(r, col.classe).toUpperCase();
+    const precoAtualRaw = cell(r, col.precoAtual);
+    const moedaRaw = cell(r, col.moeda).toUpperCase();
+    const moeda: 'BRL' | 'USD' = moedaRaw === 'USD' || classe === 'STOCK_EUA' || classe === 'ETF_EUA' ? 'USD' : 'BRL';
 
-    const mme26MRaw = cell(r, 5);
-    const macdHistMRaw = cell(r, 7);
-    const mme26SRaw = cell(r, 10);
-    const distMme26SRaw = cell(r, 11);
-    const canalSupSRaw = cell(r, 12);
-    const canalInfSRaw = cell(r, 13);
-    const coefCanalRaw = cell(r, 14);
-    const indiceForca2SRaw = cell(r, 15);
-    const poderUrsos13SRaw = cell(r, 16);
-    const estocLentoRaw = cell(r, 17);
-    const plRaw = cell(r, 20);
-    const lpaRaw = cell(r, 21);
-    const roeRaw = cell(r, 22);
-    const margemLiquidaRaw = cell(r, 23);
-    const pvpRaw = cell(r, 24);
-    const marketCapRaw = cell(r, 25);
+    const mme26MRaw = cell(r, col.mme26M);
+    const macdHistMRaw = cell(r, col.macdHistM);
+    const mme26SRaw = cell(r, col.mme26S);
+    const distMme26SRaw = cell(r, col.distMme26S);
+    const canalSupSRaw = cell(r, col.canalSupS);
+    const canalInfSRaw = cell(r, col.canalInfS);
+    const coefCanalRaw = cell(r, col.coefCanal);
+    const indiceForca2SRaw = cell(r, col.indiceForca2S);
+    const poderUrsos13SRaw = cell(r, col.poderUrsos13S);
+    const estocLentoRaw = cell(r, col.estocLento);
+    const plRaw = cell(r, col.pl);
+    const lpaRaw = cell(r, col.lpa);
+    const roeRaw = cell(r, col.roe);
+    const margemLiquidaRaw = cell(r, col.margemLiquida);
+    const pvpRaw = cell(r, col.pvp);
+    const marketCapRaw = cell(r, col.marketCap);
 
-    const zonaDeValorRaw = cell(r, 19);
+    const zonaDeValorRaw = cell(r, col.zonaDeValor);
     const zonaRange = parseZonaDeValorRange(zonaDeValorRaw);
 
     rows.push({
@@ -418,14 +480,14 @@ export async function getElderRadarData(forceRefresh = false): Promise<ElderRada
       precoAtual: parsePtBrNumber(precoAtualRaw),
       precoAtualRaw,
       moeda,
-      dataRef: cell(r, 4),
+      dataRef: cell(r, col.dataRef),
       mme26M: parsePtBrNumber(mme26MRaw),
       mme26MRaw,
-      inclMme26M: cell(r, 6).toUpperCase(),
+      inclMme26M: cell(r, col.inclMme26M).toUpperCase(),
       macdHistM: parsePtBrNumber(macdHistMRaw),
       macdHistMRaw,
-      inclMacdM: cell(r, 8).toUpperCase(),
-      statusTela1: cell(r, 9),
+      inclMacdM: cell(r, col.inclMacdM).toUpperCase(),
+      statusTela1: cell(r, col.statusTela1),
       mme26S: parsePtBrNumber(mme26SRaw),
       mme26SRaw,
       distMme26S: parsePtBrNumber(distMme26SRaw),
@@ -442,7 +504,7 @@ export async function getElderRadarData(forceRefresh = false): Promise<ElderRada
       poderUrsos13SRaw,
       estocLento: parsePtBrNumber(estocLentoRaw),
       estocLentoRaw,
-      vereditoElder: cell(r, 18),
+      vereditoElder: cell(r, col.vereditoElder),
       zonaDeValor: zonaDeValorRaw,
       zonaDeValorMin: zonaRange.min,
       zonaDeValorMax: zonaRange.max,
@@ -458,7 +520,7 @@ export async function getElderRadarData(forceRefresh = false): Promise<ElderRada
       pvpRaw,
       marketCap: parsePtBrNumber(marketCapRaw),
       marketCapRaw,
-      fonteFundamentos: cell(r, 26),
+      fonteFundamentos: cell(r, col.fonteFundamentos),
     });
   }
 
@@ -497,7 +559,7 @@ export async function getElderFundamentosData(forceRefresh = false): Promise<Eld
     return { ...cachedFundamentos.data, cached: true };
   }
 
-  const { values, source } = await fetchSheetValues('Fundamentos_3Anos', 'A1:J');
+  const { values, source } = await fetchSheetValues('Fundamentos_3Anos', 'A1:Z');
 
   // Build currency hint map from cached Radar_Elder if available
   const radarCurrencyMap = new Map<string, 'BRL' | 'USD'>();
@@ -507,30 +569,63 @@ export async function getElderFundamentosData(forceRefresh = false): Promise<Eld
     }
   }
 
+  const normalizeHeader = (s: string) =>
+    s
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim();
+
   // Headers on Row 1 (index 0), data from Row 2 (index 1)
+  let headerRowIndex = 0;
   let dataStartIndex = 1;
-  for (let i = 0; i < Math.min(values.length, 4); i++) {
-    if (cell(values[i] || [], 0).toLowerCase() === 'ticker') {
+  for (let i = 0; i < Math.min(values.length, 6); i++) {
+    const rowNorm = (values[i] || []).map((v) => normalizeHeader(String(v ?? '')));
+    if (rowNorm.some((h) => h === 'ticker' || h.startsWith('ticker'))) {
+      headerRowIndex = i;
       dataStartIndex = i + 1;
       break;
     }
   }
 
+  const fHeader = (values[headerRowIndex] || []).map((v) => normalizeHeader(String(v ?? '')));
+  const findFCol = (matchers: Array<(h: string) => boolean>, fallbackIdx: number): number => {
+    for (const fn of matchers) {
+      const idx = fHeader.findIndex(fn);
+      if (idx >= 0) return idx;
+    }
+    return fallbackIdx;
+  };
+
+  const fCol = {
+    ticker: findFCol([(h) => h === 'ticker', (h) => h.startsWith('ticker')], 0),
+    anoRef: findFCol([(h) => h.includes('ano')], 1),
+    receitaLiquida: findFCol([(h) => h.includes('receita')], 2),
+    ebitdaEbit: findFCol([(h) => h.includes('ebitda') && !h.includes('div'), (h) => h.includes('ebit') && !h.includes('div')], 3),
+    lucroLiquido: findFCol([(h) => h.includes('lucro')], 4),
+    margemLiquida: findFCol([(h) => h.includes('margem')], 5),
+    roe: findFCol([(h) => h === 'roe', (h) => h.startsWith('roe')], 6),
+    divLiqEbitda: findFCol([(h) => h.includes('div') && h.includes('ebitda'), (h) => h.includes('alavancagem')], 7),
+    dy: findFCol([(h) => h.startsWith('dy'), (h) => h.includes('dividend')], 8),
+    observacaoOrigem: findFCol([(h) => h.includes('observa'), (h) => h.includes('origem')], 9),
+  };
+
   const rows: ElderFundamentoRow[] = [];
   for (let i = dataStartIndex; i < values.length; i++) {
     const r = values[i] || [];
-    const ticker = cell(r, 0).toUpperCase();
+    const ticker = cell(r, fCol.ticker).toUpperCase();
     if (!ticker || ticker === 'TICKER') continue;
 
-    const anoRef = cell(r, 1);
-    const receitaLiquidaRaw = cell(r, 2);
-    const ebitdaEbitRaw = cell(r, 3);
-    const lucroLiquidoRaw = cell(r, 4);
-    const margemLiquidaRaw = cell(r, 5);
-    const roeRaw = cell(r, 6);
-    const divLiqEbitdaRaw = cell(r, 7);
-    const dyRaw = cell(r, 8);
-    const observacaoOrigem = cell(r, 9);
+    const anoRef = cell(r, fCol.anoRef);
+    const receitaLiquidaRaw = cell(r, fCol.receitaLiquida);
+    const ebitdaEbitRaw = cell(r, fCol.ebitdaEbit);
+    const lucroLiquidoRaw = cell(r, fCol.lucroLiquido);
+    const margemLiquidaRaw = cell(r, fCol.margemLiquida);
+    const roeRaw = cell(r, fCol.roe);
+    const divLiqEbitdaRaw = cell(r, fCol.divLiqEbitda);
+    const dyRaw = cell(r, fCol.dy);
+    const observacaoOrigem = cell(r, fCol.observacaoOrigem);
 
     rows.push({
       ticker,
@@ -601,9 +696,19 @@ let scriptJob: {
   error: null,
 };
 
+function stripOuterQuotes(v: string): string {
+  const s = v.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
 function getAppsScriptConfig() {
-  const url = (process.env.GOOGLE_APPS_SCRIPT_URL || '').trim();
-  const secret = (process.env.GOOGLE_APPS_SCRIPT_SECRET || '').trim();
+  const rawUrl = stripOuterQuotes(process.env.GOOGLE_APPS_SCRIPT_URL || '');
+  // Normalize multi-account Chrome URLs like /macros/u/1/s/.../exec -> /macros/s/.../exec
+  const url = rawUrl.replace(/\/macros\/u\/\d+\/s\//i, '/macros/s/');
+  const secret = stripOuterQuotes(process.env.GOOGLE_APPS_SCRIPT_SECRET || '');
   return { url, secret, configured: Boolean(url) };
 }
 
@@ -704,8 +809,14 @@ export function triggerElderAppsScript(): ElderScriptStatus {
 
       const rawText = await resp.text();
 
+      if (resp.status === 401 || resp.status === 403) {
+        throw new Error(
+          `Acesso recusado pelo Google Apps Script (HTTP ${resp.status}). No Apps Script vá em Implantar → Gerenciar implantações → editar (lápis) e confirme: "Quem pode acessar" = "Qualquer pessoa" (NÃO "Qualquer pessoa com uma Conta do Google" nem "Somente eu"), e que a URL no Render termina em /exec (não /dev).`
+        );
+      }
+
       if (/<!DOCTYPE html|<html/i.test(rawText.slice(0, 400))) {
-        const isAuthWall = /accounts\.google\.com|Sign in|Fazer login/i.test(rawText);
+        const isAuthWall = /accounts\.google\.com|Sign in|Fazer login|Unauthorized/i.test(rawText);
         throw new Error(
           isAuthWall
             ? 'O Apps Script exigiu login Google. Em Implantar → Gerenciar implantações, defina "Quem pode acessar" como "Qualquer pessoa" (a proteção é feita pelo token GOOGLE_APPS_SCRIPT_SECRET).'
