@@ -14,7 +14,12 @@ import {
   searchMarketTickers,
 } from './server/marketService.js';
 import { getBinanceServerStatus, syncBinanceAccount } from './server/binanceService.js';
-import { getElderFundamentosData, getElderRadarData } from './server/elderSheetsService.js';
+import {
+  getElderFundamentosData,
+  getElderRadarData,
+  getElderScriptStatus,
+  triggerElderAppsScript,
+} from './server/elderSheetsService.js';
 import {
   getLiveCompanyBundle,
   publishStatement,
@@ -278,6 +283,20 @@ async function startServer() {
         error: err?.message || 'Erro ao carregar aba Fundamentos_3Anos da planilha Google Sheets.',
       });
     }
+  });
+
+  app.get('/api/elder/script-status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getElderScriptStatus());
+  });
+
+  app.post('/api/elder/run-script', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const status = triggerElderAppsScript();
+    if (!status.configured) {
+      return res.status(400).json(status);
+    }
+    return res.status(202).json(status);
   });
 
   // =========================================================================

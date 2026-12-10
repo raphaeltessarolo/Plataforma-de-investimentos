@@ -20,10 +20,12 @@ import {
   LayoutList,
   BarChart3,
   Info,
+  Play,
 } from 'lucide-react';
 import { ElderFundamentoRow, ElderFundamentosResponse } from '../types';
 import { useUI } from '../contexts/UIContext';
 import { useChatbot } from '../contexts/ChatbotContext';
+import { useElderScriptRunner } from '../hooks/useElderScriptRunner';
 
 type OverviewSortField =
   | 'ticker'
@@ -149,6 +151,16 @@ export function ElderFundamentosPage() {
   useEffect(() => {
     fetchFundamentos(false);
   }, [fetchFundamentos]);
+
+  const {
+    isRunning: scriptRunning,
+    isConfigured: scriptConfigured,
+    elapsedSec: scriptElapsedSec,
+    triggerScript,
+  } = useElderScriptRunner({
+    onCompleted: () => fetchFundamentos(true),
+    notify,
+  });
 
   const rows = useMemo(() => data?.rows || [], [data]);
 
@@ -290,17 +302,67 @@ export function ElderFundamentosPage() {
             Triple Screen
           </button>
 
+          {scriptConfigured && (
+            <button
+              type="button"
+              onClick={() => fetchFundamentos(true)}
+              disabled={refreshing || loading || scriptRunning}
+              title="Apenas re-ler os dados atuais da planilha sem rodar o script (~1s)"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+              Só re-ler
+            </button>
+          )}
+
           <button
             type="button"
-            onClick={() => fetchFundamentos(true)}
-            disabled={refreshing || loading}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-3.5 py-2 text-xs font-bold text-white shadow-2xs hover:bg-teal-700 disabled:opacity-50"
+            onClick={() => (scriptConfigured ? triggerScript() : fetchFundamentos(true))}
+            disabled={refreshing || loading || scriptRunning}
+            title={
+              scriptConfigured
+                ? 'Executa o script da planilha no Google Drive (~1 min) e importa os dados novos automaticamente'
+                : 'Re-lê os dados atuais da planilha sem cache'
+            }
+            className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-3.5 py-2 text-xs font-bold text-white shadow-2xs hover:bg-teal-700 disabled:opacity-60"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-            Atualizar Planilha
+            {scriptRunning ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Recalculando... {scriptElapsedSec}s
+              </>
+            ) : scriptConfigured ? (
+              <>
+                <Play className="h-3.5 w-3.5" />
+                Atualizar Planilha
+              </>
+            ) : (
+              <>
+                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                Atualizar Planilha
+              </>
+            )}
           </button>
         </div>
       </div>
+
+      {/* Live Apps Script Execution Progress Banner */}
+      {scriptRunning && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-teal-200 bg-teal-50/90 px-4 py-3 text-xs text-teal-950 shadow-2xs">
+          <div className="flex items-center gap-2.5">
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-teal-600" />
+            <div>
+              <span className="font-bold">
+                Executando script da planilha Radar_Elder_Investimentos no Google Drive...
+              </span>{' '}
+              <span className="text-teal-800">
+                (geralmente ~1 min · decorrido{' '}
+                <strong className="font-mono-num">{scriptElapsedSec}s</strong>). Os dados serão importados automaticamente assim que concluir.
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* View Mode Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-3">

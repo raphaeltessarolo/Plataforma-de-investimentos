@@ -566,3 +566,191 @@ export async function getElderFundamentosData(forceRefresh = false): Promise<Eld
   cachedFundamentos = { data: response, ts: Date.now() };
   return response;
 }
+
+// =========================================================================
+// Google Apps Script Web App Remote Trigger (Recalcular Planilha + Reimportar)
+// =========================================================================
+export interface ElderScriptStatus {
+  configured: boolean;
+  status: 'idle' | 'running' | 'completed' | 'error';
+  jobId: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  elapsedSec: number;
+  durationSec: number | null;
+  message: string | null;
+  error: string | null;
+}
+
+const SCRIPT_TIMEOUT_MS = 240_000; // 4 minutes (script typically takes ~60s)
+const STALE_RUNNING_MS = 300_000; // 5 minutes safety guard
+
+let scriptJob: {
+  status: 'idle' | 'running' | 'completed' | 'error';
+  jobId: string | null;
+  startedAtMs: number | null;
+  finishedAtMs: number | null;
+  message: string | null;
+  error: string | null;
+} = {
+  status: 'idle',
+  jobId: null,
+  startedAtMs: null,
+  finishedAtMs: null,
+  message: null,
+  error: null,
+};
+
+function getAppsScriptConfig() {
+  const url = (process.env.GOOGLE_APPS_SCRIPT_URL || '').trim();
+  const secret = (process.env.GOOGLE_APPS_SCRIPT_SECRET || '').trim();
+  return { url, secret, configured: Boolean(url) };
+}
+
+export function getElderScriptStatus(): ElderScriptStatus {
+  const { configured } = getAppsScriptConfig();
+  const now = Date.now();
+
+  // Safety guard: reset if a running job somehow hung beyond STALE_RUNNING_MS
+  if (scriptJob.status === 'running' && scriptJob.startedAtMs && now - scriptJob.startedAtMs > STALE_RUNNING_MS) {
+    scriptJob = {
+      ...scriptJob,
+      status: 'error',
+      finishedAtMs: now,
+      error: 'Tempo limite excedido ao aguardar o Google Apps Script. Tente novamente.',
+    };
+  }
+
+  const elapsedSec =
+    scriptJob.status === 'running' && scriptJob.startedAtMs
+      ? Math.max(0, Math.round((now - scriptJob.startedAtMs) / 1000))
+      : scriptJob.startedAtMs && scriptJob.finishedAtMs
+      ? Math.max(0, Math.round((scriptJob.finishedAtMs - scriptJob.startedAtMs) / 1000))
+      : 0;
+
+  const durationSec =
+    scriptJob.startedAtMs && scriptJob.finishedAtMs
+      ? Math.max(1, Math.round((scriptJob.finishedAtMs - scriptJob.startedAtMs) / 1000))
+      : null;
+
+  return {
+    configured,
+    status: scriptJob.status,
+    jobId: scriptJob.jobId,
+    startedAt: scriptJob.startedAtMs ? new Date(scriptJob.startedAtMs).toISOString() : null,
+    finishedAt: scriptJob.finishedAtMs ? new Date(scriptJob.finishedAtMs).toISOString() : null,
+    elapsedSec,
+    durationSec,
+    message: scriptJob.message,
+    error: scriptJob.error,
+  };
+}
+
+export function triggerElderAppsScript(): ElderScriptStatus {
+  const { url, secret, configured } = getAppsScriptConfig();
+  if (!configured) {
+    return {
+      configured: false,
+      status: 'error',
+      jobId: null,
+      startedAt: null,
+      finishedAt: null,
+      elapsedSec: 0,
+      durationSec: null,
+      message: null,
+      error:
+        'Variável GOOGLE_APPS_SCRIPT_URL não configurada no Render. Publique o Apps Script da planilha como App da Web e cadastre GOOGLE_APPS_SCRIPT_URL (e GOOGLE_APPS_SCRIPT_SECRET) no Render.',
+    };
+  }
+
+  const current = getElderScriptStatus();
+  if (current.status === 'running') {
+    return current;
+  }
+
+  const jobId = `elder_script_${Date.now()}`;
+  const startedAtMs = Date.now();
+  scriptJob = {
+    status: 'running',
+    jobId,
+    startedAtMs,
+    finishedAtMs: null,
+    message: 'Executando script de atualização na planilha Google Sheets...',
+    error: null,
+  };
+
+  // Run asynchronously in the Node process so Render/browser HTTP proxy never times out
+  (async () => {
+    try {
+      const targetUrl = new URL(url);
+      if (secret && !targetUrl.searchParams.has('secret')) {
+        targetUrl.searchParams.set('secret', secret);
+      }
+
+      const resp = await fetch(targetUrl.toString(), {
+        method: 'POST',
+        redirect: 'follow',
+        headers: {
+          'Content-Type': 'text/plain;charset=utf-8',
+          'User-Agent': 'InvestDash/2.0',
+        },
+        body: JSON.stringify({
+          secret,
+          source: 'investdash',
+          triggeredAt: new Date().toISOString(),
+        }),
+        signal: AbortSignal.timeout(SCRIPT_TIMEOUT_MS),
+      });
+
+      const rawText = await resp.text();
+
+      if (/<!DOCTYPE html|<html/i.test(rawText.slice(0, 400))) {
+        const isAuthWall = /accounts\.google\.com|Sign in|Fazer login/i.test(rawText);
+        throw new Error(
+          isAuthWall
+            ? 'O Apps Script exigiu login Google. Em Implantar → Gerenciar implantações, defina "Quem pode acessar" como "Qualquer pessoa" (a proteção é feita pelo token GOOGLE_APPS_SCRIPT_SECRET).'
+            : `O Google Apps Script retornou HTML inesperado (HTTP ${resp.status}). Verifique se a URL é a de App da Web terminando em /exec e se a função doPost(e) está implantada.`
+        );
+      }
+
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = null;
+      }
+
+      if (!resp.ok || parsed?.ok === false || parsed?.error) {
+        throw new Error(
+          parsed?.error || parsed?.message || `Falha ao executar Google Apps Script (HTTP ${resp.status}).`
+        );
+      }
+
+      // Invalidate both 15-min caches and pre-warm with freshly computed sheet data
+      cachedRadar = null;
+      cachedFundamentos = null;
+      await Promise.allSettled([getElderRadarData(true), getElderFundamentosData(true)]);
+
+      scriptJob = {
+        ...scriptJob,
+        status: 'completed',
+        finishedAtMs: Date.now(),
+        message: parsed?.message || 'Planilha recalculada com sucesso e dados importados!',
+        error: null,
+      };
+    } catch (err: any) {
+      const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+      scriptJob = {
+        ...scriptJob,
+        status: 'error',
+        finishedAtMs: Date.now(),
+        message: null,
+        error: isTimeout
+          ? 'O script da planilha demorou mais de 4 minutos para responder. Verifique os registros de execução no Google Apps Script.'
+          : err?.message || 'Erro ao acionar o script da planilha.',
+      };
+    }
+  })();
+
+  return getElderScriptStatus();
+}
