@@ -20,6 +20,8 @@ import {
   ShieldAlert,
   X,
   ArrowRight,
+  FileSpreadsheet,
+  UploadCloud,
 } from 'lucide-react';
 import {
   Asset,
@@ -467,6 +469,148 @@ export function SmartAportePage() {
       setElderSyncModalOpen(false);
     } finally {
       setElderSyncApplying(false);
+    }
+  };
+
+  // Export Consolidated Portfolio + Smart Aporte Ideal Weights to Dedicated Google Sheets Tab ("Carteira_InvestDash")
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportingSheets, setExportingSheets] = useState(false);
+  const [exportError, setExportError] = useState('');
+
+  const portfolioExportData = useMemo(() => {
+    // Group ALL smartPositions (active + planned, all 6 classes) by category to compute structural Ideal %
+    const byCat = new Map<AssetCategory, typeof smartPositions>();
+    for (const pos of smartPositions) {
+      const arr = byCat.get(pos.asset.category) || [];
+      arr.push(pos);
+      byCat.set(pos.asset.category, arr);
+    }
+
+    const catOrder = new Map(CATEGORIES.map((c, idx) => [c, idx]));
+
+    const rows = smartPositions
+      .map((pos) => {
+        const cat = pos.asset.category;
+        const macroPct = Number(targets.macro[cat] || 0);
+        const catPeers = byCat.get(cat) || [];
+        const walletName = targets.assetWallets[pos.asset.id] || 'Geral';
+
+        const allBuckets = Array.from(
+          new Set(catPeers.map((p) => targets.assetWallets[p.asset.id] || 'Geral'))
+        );
+        const rawBucketWeight = (b: string) => {
+          if (b !== 'Geral' && targets.meso[b] !== undefined && Number(targets.meso[b]) > 0) {
+            return Number(targets.meso[b]);
+          }
+          return 100 / Math.max(1, allBuckets.length);
+        };
+        const sumBucketWeights = allBuckets.reduce((s, b) => s + rawBucketWeight(b), 0);
+        const normalizedWalletShare =
+          sumBucketWeights > 0 ? rawBucketWeight(walletName) / sumBucketWeights : 1;
+
+        const peersInBucket = catPeers.filter(
+          (p) => (targets.assetWallets[p.asset.id] || 'Geral') === walletName
+        );
+        const sumMicroBucket = peersInBucket.reduce(
+          (s, p) => s + Math.max(0, Number(targets.micro[p.asset.id] ?? 25)),
+          0
+        );
+        const myMicro = Math.max(0, Number(targets.micro[pos.asset.id] ?? 25));
+        const microWeight =
+          sumMicroBucket > 0 ? myMicro / sumMicroBucket : 1 / Math.max(1, peersInBucket.length);
+
+        const pesoIdealPct = Number((macroPct * normalizedWalletShare * microWeight).toFixed(2));
+        const pesoAtualPct = Number((pos.weightPercent || 0).toFixed(2));
+        const gapPp = Number((pesoAtualPct - pesoIdealPct).toFixed(2));
+        const ceilingVal = targets.ceilingPrices[pos.asset.id] ?? pos.asset.ceilingPrice;
+        const isSuspended =
+          ignoredSet.has(pos.asset.id) ||
+          suspendedCatSet.has(cat) ||
+          suspendedWalletSet.has(`${cat}::${walletName}`);
+
+        return {
+          assetId: pos.asset.id,
+          ticker: pos.asset.ticker,
+          nome: pos.asset.name || pos.asset.ticker,
+          status: pos.isPlannedOnly
+            ? ('Planejado (Smart Aporte)' as const)
+            : ('Em Carteira' as const),
+          classe: cat,
+          subcarteira: walletName,
+          moeda: pos.asset.currency,
+          quantidade: Number((pos.quantity || 0).toFixed(pos.asset.category === 'Cripto' ? 6 : 4)),
+          precoMedio: Number((pos.averagePrice || 0).toFixed(2)),
+          precoAtual: Number((pos.currentPriceOriginal || 0).toFixed(2)),
+          precoTeto: ceilingVal && ceilingVal > 0 ? Number(ceilingVal.toFixed(2)) : null,
+          valorAtualBRL: Number((pos.currentValueBRL || 0).toFixed(2)),
+          pesoAtualPct,
+          pesoIdealPct,
+          gapPp,
+          aporteSuspenso: isSuspended ? ('SIM' as const) : ('NÃO' as const),
+        };
+      })
+      .sort((a, b) => {
+        const ca = catOrder.get(a.classe as AssetCategory) ?? 99;
+        const cb = catOrder.get(b.classe as AssetCategory) ?? 99;
+        if (ca !== cb) return ca - cb;
+        if (a.subcarteira !== b.subcarteira) return a.subcarteira.localeCompare(b.subcarteira);
+        return b.pesoIdealPct - a.pesoIdealPct || a.ticker.localeCompare(b.ticker);
+      });
+
+    const emCarteira = rows.filter((r) => r.status === 'Em Carteira').length;
+    const planejados = rows.length - emCarteira;
+    const somaPesoIdealPct = Number(rows.reduce((s, r) => s + r.pesoIdealPct, 0).toFixed(2));
+
+    return {
+      rows,
+      summary: {
+        totalPatrimonioBRL: Number((summary.totalNetWorthBRL || 0).toFixed(2)),
+        usdBrl: Number((effectiveExchangeRate || 5.75).toFixed(4)),
+        totalAtivos: rows.length,
+        emCarteira,
+        planejados,
+        somaPesoIdealPct,
+      },
+    };
+  }, [smartPositions, targets, ignoredSet, suspendedCatSet, suspendedWalletSet, summary.totalNetWorthBRL, effectiveExchangeRate]);
+
+  const handleExportPortfolioToSheets = async () => {
+    if (portfolioExportData.rows.length === 0) {
+      notify('Nenhum ativo disponível para exportar.', 'info');
+      return;
+    }
+    setExportingSheets(true);
+    setExportError('');
+    try {
+      const resp = await fetch('/api/elder/export-portfolio', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sheetName: 'Carteira_InvestDash',
+          exportedAt: new Date().toISOString(),
+          summary: portfolioExportData.summary,
+          rows: portfolioExportData.rows.map(({ assetId: _id, ...rest }) => rest),
+        }),
+      });
+      const json = await resp.json();
+      if (!resp.ok || !json?.ok) {
+        const msg = json?.error || 'Não foi possível exportar para o Google Sheets.';
+        setExportError(msg);
+        notify(msg, 'error');
+        return;
+      }
+      notify(
+        json.message ||
+          `${json.rowsExported || portfolioExportData.rows.length} ativos exportados para a aba "${json.sheetName || 'Carteira_InvestDash'}"!`,
+        'success'
+      );
+      setExportModalOpen(false);
+    } catch (err: any) {
+      const msg = err?.message || 'Erro de rede ao exportar carteira para o Google Sheets.';
+      setExportError(msg);
+      notify(msg, 'error');
+    } finally {
+      setExportingSheets(false);
     }
   };
 
@@ -1301,6 +1445,20 @@ export function SmartAportePage() {
                   {elderSyncPreviewRows.filter((r) => r.isDifferent).length}
                 </span>
               )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setExportError('');
+                setExportModalOpen(true);
+              }}
+              disabled={portfolioExportData.rows.length === 0}
+              title="Exporta todos os ativos em carteira e planejados (com Preço Médio e % Ideal) para a nova aba Carteira_InvestDash no Google Sheets"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 shadow-2xs hover:border-teal-400 hover:bg-teal-50 hover:text-teal-900 disabled:opacity-50"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-teal-600" />
+              Exportar p/ Sheets
             </button>
           </div>
         </div>
@@ -2594,6 +2752,198 @@ export function SmartAportePage() {
                       .length
                   }{' '}
                   Preço(s) Teto
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Export Consolidated Portfolio & Ideal Weights to Google Sheets ("Carteira_InvestDash") */}
+      {exportModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
+          onClick={() => !exportingSheets && setExportModalOpen(false)}
+        >
+          <div
+            className="flex max-h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="flex items-start justify-between gap-4 border-b border-slate-200 bg-slate-50 px-6 py-4">
+              <div>
+                <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
+                  <FileSpreadsheet className="h-5 w-5 text-teal-600" />
+                  Exportar Carteira &amp; Metas para Google Sheets
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Grava todos os ativos em carteira e planejados (todas as classes) na aba dedicada{' '}
+                  <strong className="font-mono-num text-slate-800">Carteira_InvestDash</strong> — mantendo{' '}
+                  <strong>Config</strong>, <strong>Radar_Elder</strong>, <strong>Fundamentos_3Anos</strong> e{' '}
+                  <strong>Diario_Operacoes</strong> 100% intocadas.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => !exportingSheets && setExportModalOpen(false)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {/* Summary Strip */}
+            <div className="grid grid-cols-2 gap-3 border-b border-slate-100 bg-white px-6 py-3 sm:grid-cols-4">
+              <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase text-slate-500">Total de Ativos</div>
+                <div className="mt-0.5 font-mono-num text-sm font-bold text-slate-900">
+                  {portfolioExportData.summary.totalAtivos}{' '}
+                  <span className="font-sans text-[11px] font-normal text-slate-500">
+                    ({portfolioExportData.summary.emCarteira} carteira · {portfolioExportData.summary.planejados} planej.)
+                  </span>
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase text-slate-500">Patrimônio Total</div>
+                <div className="mt-0.5 font-mono-num text-sm font-bold text-slate-900">
+                  {maskCurrency(portfolioExportData.summary.totalPatrimonioBRL)}
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase text-slate-500">Soma Peso Ideal</div>
+                <div className="mt-0.5 font-mono-num text-sm font-bold text-teal-700">
+                  {formatPercent(portfolioExportData.summary.somaPesoIdealPct, 1)}
+                </div>
+              </div>
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase text-emerald-700">Aba Destino</div>
+                <div className="mt-0.5 font-mono-num text-sm font-bold text-emerald-900">
+                  Carteira_InvestDash
+                </div>
+              </div>
+            </div>
+
+            {/* Body */}
+            <div className="flex-1 overflow-y-auto p-5 space-y-3">
+              {exportError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 p-3.5 text-xs text-red-800">
+                  <div className="flex items-center gap-1.5 font-bold">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
+                    Erro na exportação
+                  </div>
+                  <p className="mt-1">{exportError}</p>
+                </div>
+              )}
+
+              <div className="overflow-x-auto rounded-xl border border-slate-200">
+                <table className="w-full text-left text-xs tabular-nums">
+                  <thead className="border-b border-slate-200 bg-slate-50 text-[10px] uppercase text-slate-500">
+                    <tr>
+                      <th className="px-3 py-2.5">Ativo</th>
+                      <th className="px-3 py-2.5">Status</th>
+                      <th className="px-3 py-2.5">Classe / Subcarteira</th>
+                      <th className="px-3 py-2.5 text-right">Qtd.</th>
+                      <th className="px-3 py-2.5 text-right">Preço Médio</th>
+                      <th className="px-3 py-2.5 text-right">Preço Atual</th>
+                      <th className="px-3 py-2.5 text-right">Peso Atual</th>
+                      <th className="px-3 py-2.5 text-right">Peso Ideal</th>
+                      <th className="px-3 py-2.5 text-right">Gap</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {portfolioExportData.rows.map((row) => (
+                      <tr key={row.assetId} className="bg-white hover:bg-slate-50/60">
+                        <td className="px-3 py-2">
+                          <div className="flex items-center gap-1.5">
+                            <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono-num text-[11px] font-bold text-white">
+                              {row.ticker}
+                            </span>
+                            {row.aporteSuspenso === 'SIM' && (
+                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold text-amber-900">
+                                Suspenso
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2">
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                              row.status === 'Em Carteira'
+                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                : 'bg-teal-50 text-teal-800 border border-teal-200'
+                            }`}
+                          >
+                            {row.status === 'Em Carteira' ? 'Em Carteira' : 'Planejado'}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-slate-700">
+                          <span className="font-semibold">{row.classe}</span>
+                          <span className="text-slate-400"> · {row.subcarteira}</span>
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono-num text-slate-700">
+                          {row.quantidade > 0 ? row.quantidade.toLocaleString('pt-BR') : '0'}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono-num font-semibold text-slate-900">
+                          {row.precoMedio > 0 ? maskCurrency(row.precoMedio, row.moeda) : '—'}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono-num text-slate-600">
+                          {row.precoAtual > 0 ? maskCurrency(row.precoAtual, row.moeda) : '—'}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono-num text-slate-600">
+                          {formatPercent(row.pesoAtualPct, 2)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono-num font-bold text-teal-700">
+                          {formatPercent(row.pesoIdealPct, 2)}
+                        </td>
+                        <td
+                          className={`px-3 py-2 text-right font-mono-num font-semibold ${
+                            row.gapPp < -0.5
+                              ? 'text-teal-700'
+                              : row.gapPp > 0.5
+                              ? 'text-amber-700'
+                              : 'text-slate-500'
+                          }`}
+                        >
+                          {row.gapPp > 0 ? `+${row.gapPp.toFixed(2)}` : row.gapPp.toFixed(2)} p.p.
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Footer */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-6 py-3.5">
+              <div className="text-[11px] text-slate-500">
+                Inclui 15 colunas completas (Preço Médio, Preço Teto, Valor Atual em R$, Peso Atual, Peso Ideal, Gap e Aporte Suspenso).
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setExportModalOpen(false)}
+                  disabled={exportingSheets}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportPortfolioToSheets}
+                  disabled={exportingSheets || portfolioExportData.rows.length === 0}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-4 py-2 text-xs font-bold text-white shadow-2xs hover:bg-teal-700 disabled:opacity-50"
+                >
+                  {exportingSheets ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Gravando no Google Sheets...
+                    </>
+                  ) : (
+                    <>
+                      <UploadCloud className="h-4 w-4" />
+                      Exportar {portfolioExportData.rows.length} Ativos para Carteira_InvestDash
+                    </>
+                  )}
                 </button>
               </div>
             </div>

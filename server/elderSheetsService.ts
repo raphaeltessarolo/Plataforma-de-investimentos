@@ -865,3 +865,184 @@ export function triggerElderAppsScript(): ElderScriptStatus {
 
   return getElderScriptStatus();
 }
+
+// =========================================================================
+// Export Consolidated Portfolio + Smart Aporte Ideal Weights to Dedicated Tab
+// =========================================================================
+export interface ElderPortfolioExportRow {
+  ticker: string;
+  nome: string;
+  status: 'Em Carteira' | 'Planejado (Smart Aporte)';
+  classe: string;
+  subcarteira: string;
+  moeda: 'BRL' | 'USD';
+  quantidade: number;
+  precoMedio: number;
+  precoAtual: number;
+  precoTeto: number | null;
+  valorAtualBRL: number;
+  pesoAtualPct: number;
+  pesoIdealPct: number;
+  gapPp: number;
+  aporteSuspenso: 'SIM' | 'NÃO';
+}
+
+export interface ElderPortfolioExportPayload {
+  sheetName?: string;
+  exportedAt?: string;
+  summary: {
+    totalPatrimonioBRL: number;
+    usdBrl: number;
+    totalAtivos: number;
+    emCarteira: number;
+    planejados: number;
+    somaPesoIdealPct: number;
+  };
+  rows: ElderPortfolioExportRow[];
+}
+
+export interface ElderPortfolioExportResult {
+  ok: boolean;
+  sheetName: string;
+  rowsExported: number;
+  exportedAt: string;
+  message?: string;
+  error?: string;
+}
+
+export async function exportPortfolioToElderSheet(
+  payload: ElderPortfolioExportPayload
+): Promise<ElderPortfolioExportResult> {
+  const sheetName = (payload.sheetName || 'Carteira_InvestDash').trim() || 'Carteira_InvestDash';
+  const exportedAt = payload.exportedAt || new Date().toISOString();
+  const { url, secret, configured } = getAppsScriptConfig();
+
+  if (!configured) {
+    return {
+      ok: false,
+      sheetName,
+      rowsExported: 0,
+      exportedAt,
+      error:
+        'Variável GOOGLE_APPS_SCRIPT_URL não configurada no Render. Configure o Webhook do Google Apps Script para exportar para a aba Carteira_InvestDash.',
+    };
+  }
+
+  if (!Array.isArray(payload.rows) || payload.rows.length === 0) {
+    return {
+      ok: false,
+      sheetName,
+      rowsExported: 0,
+      exportedAt,
+      error: 'Nenhum ativo disponível para exportar.',
+    };
+  }
+
+  try {
+    const targetUrl = new URL(url);
+    if (secret && !targetUrl.searchParams.has('secret')) {
+      targetUrl.searchParams.set('secret', secret);
+    }
+
+    const resp = await fetch(targetUrl.toString(), {
+      method: 'POST',
+      redirect: 'follow',
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+        'User-Agent': 'InvestDash/2.0',
+      },
+      body: JSON.stringify({
+        action: 'export_portfolio',
+        secret,
+        source: 'investdash',
+        sheetName,
+        exportedAt,
+        summary: payload.summary,
+        rows: payload.rows,
+      }),
+      signal: AbortSignal.timeout(60_000),
+    });
+
+    const rawText = await resp.text();
+
+    if (resp.status === 401 || resp.status === 403) {
+      return {
+        ok: false,
+        sheetName,
+        rowsExported: 0,
+        exportedAt,
+        error: `Acesso recusado pelo Google Apps Script (HTTP ${resp.status}). Confirme que "Quem pode acessar" está como "Qualquer pessoa" e a URL termina em /exec.`,
+      };
+    }
+
+    if (/<!DOCTYPE html|<html/i.test(rawText.slice(0, 400))) {
+      return {
+        ok: false,
+        sheetName,
+        rowsExported: 0,
+        exportedAt,
+        error: `O Google Apps Script retornou HTML inesperado (HTTP ${resp.status}). Verifique se a implantação do App da Web está atualizada.`,
+      };
+    }
+
+    let parsed: any = null;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
+    }
+
+    if (!resp.ok || parsed?.ok === false || parsed?.error) {
+      return {
+        ok: false,
+        sheetName,
+        rowsExported: 0,
+        exportedAt,
+        error: parsed?.error || parsed?.message || `Falha ao exportar carteira (HTTP ${resp.status}).`,
+      };
+    }
+
+    if (parsed?.action && parsed.action !== 'export_portfolio') {
+      return {
+        ok: false,
+        sheetName,
+        rowsExported: 0,
+        exportedAt,
+        error:
+          'O Apps Script ainda está com a versão antiga do doPost(e) sem suporte a export_portfolio. Atualize o bloco doPost no Apps Script e publique uma Nova versão.',
+      };
+    }
+
+    if (!parsed?.action && !parsed?.sheetName) {
+      return {
+        ok: false,
+        sheetName,
+        rowsExported: 0,
+        exportedAt,
+        error:
+          'O Apps Script respondeu sem confirmar a gravação da aba Carteira_InvestDash. Atualize o código doPost(e) no Apps Script e reimplante como Nova versão.',
+      };
+    }
+
+    return {
+      ok: true,
+      sheetName: String(parsed?.sheetName || sheetName),
+      rowsExported: Number(parsed?.rowsExported ?? payload.rows.length),
+      exportedAt,
+      message:
+        parsed?.message ||
+        `${payload.rows.length} ativo(s) exportados com sucesso para a aba "${sheetName}"!`,
+    };
+  } catch (err: any) {
+    const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    return {
+      ok: false,
+      sheetName,
+      rowsExported: 0,
+      exportedAt,
+      error: isTimeout
+        ? 'Tempo limite excedido (60s) ao gravar no Google Sheets. Tente novamente.'
+        : err?.message || 'Erro de rede ao exportar carteira para o Google Sheets.',
+    };
+  }
+}

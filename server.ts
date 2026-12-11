@@ -15,6 +15,7 @@ import {
 } from './server/marketService.js';
 import { getBinanceServerStatus, syncBinanceAccount } from './server/binanceService.js';
 import {
+  exportPortfolioToElderSheet,
   getElderFundamentosData,
   getElderRadarData,
   getElderScriptStatus,
@@ -297,6 +298,34 @@ async function startServer() {
       return res.status(400).json(status);
     }
     return res.status(202).json(status);
+  });
+
+  app.post('/api/elder/export-portfolio', async (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await exportPortfolioToElderSheet({
+        sheetName: typeof req.body?.sheetName === 'string' ? req.body.sheetName : 'Carteira_InvestDash',
+        exportedAt: typeof req.body?.exportedAt === 'string' ? req.body.exportedAt : new Date().toISOString(),
+        summary: req.body?.summary || {
+          totalPatrimonioBRL: 0,
+          usdBrl: 0,
+          totalAtivos: 0,
+          emCarteira: 0,
+          planejados: 0,
+          somaPesoIdealPct: 0,
+        },
+        rows: Array.isArray(req.body?.rows) ? req.body.rows : [],
+      });
+      return res.status(result.ok ? 200 : 400).json(result);
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        sheetName: 'Carteira_InvestDash',
+        rowsExported: 0,
+        exportedAt: new Date().toISOString(),
+        error: err?.message || 'Erro ao exportar carteira para o Google Sheets.',
+      });
+    }
   });
 
   // =========================================================================
