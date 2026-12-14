@@ -867,7 +867,7 @@ export function triggerElderAppsScript(): ElderScriptStatus {
 }
 
 // =========================================================================
-// Export Consolidated Portfolio + Smart Aporte Ideal Weights to Dedicated Tab
+// Export Consolidated Portfolio + Smart Aporte 3-Level Distribution Mirror
 // =========================================================================
 export interface ElderPortfolioExportRow {
   ticker: string;
@@ -875,35 +875,62 @@ export interface ElderPortfolioExportRow {
   status: 'Em Carteira' | 'Planejado (Smart Aporte)';
   classe: string;
   subcarteira: string;
+  corretoras?: string;
   moeda: 'BRL' | 'USD';
   quantidade: number;
   precoMedio: number;
   precoAtual: number;
   precoTeto: number | null;
+  valorInvestidoBRL?: number;
   valorAtualBRL: number;
+  lucroPrejuizoBRL?: number;
+  rentabilidadePct?: number;
+  dividendosRecebidosBRL?: number;
+  pesoMicroPct?: number;
   pesoAtualPct: number;
   pesoIdealPct: number;
   gapPp: number;
   aporteSuspenso: 'SIM' | 'NÃO';
+  indexadorTaxa?: string;
+  vencimento?: string;
+  emissor?: string;
+  isentoIR?: string;
+  valorBrutoBRL?: number | null;
+  irEstimadoBRL?: number | null;
 }
 
 export interface ElderPortfolioExportPayload {
   sheetName?: string;
+  distributionSheetName?: string;
   exportedAt?: string;
   summary: {
     totalPatrimonioBRL: number;
+    totalInvestidoBRL?: number;
+    lucroTotalBRL?: number;
+    rentabilidadeGlobalPct?: number;
+    totalDividendosBRL?: number;
     usdBrl: number;
+    cdi?: number;
+    selic?: number;
+    ipca?: number;
     totalAtivos: number;
     emCarteira: number;
     planejados: number;
     somaPesoIdealPct: number;
   };
   rows: ElderPortfolioExportRow[];
+  distribution?: {
+    macro?: any[];
+    meso?: any[];
+    brokers?: any[];
+    fixedIncomeByIndexer?: any[];
+  };
 }
 
 export interface ElderPortfolioExportResult {
   ok: boolean;
   sheetName: string;
+  distributionSheetName: string;
   rowsExported: number;
   exportedAt: string;
   message?: string;
@@ -914,6 +941,8 @@ export async function exportPortfolioToElderSheet(
   payload: ElderPortfolioExportPayload
 ): Promise<ElderPortfolioExportResult> {
   const sheetName = (payload.sheetName || 'Carteira_InvestDash').trim() || 'Carteira_InvestDash';
+  const distributionSheetName =
+    (payload.distributionSheetName || 'Distribuicao_SmartAporte').trim() || 'Distribuicao_SmartAporte';
   const exportedAt = payload.exportedAt || new Date().toISOString();
   const { url, secret, configured } = getAppsScriptConfig();
 
@@ -921,10 +950,11 @@ export async function exportPortfolioToElderSheet(
     return {
       ok: false,
       sheetName,
+      distributionSheetName,
       rowsExported: 0,
       exportedAt,
       error:
-        'Variável GOOGLE_APPS_SCRIPT_URL não configurada no Render. Configure o Webhook do Google Apps Script para exportar para a aba Carteira_InvestDash.',
+        'Variável GOOGLE_APPS_SCRIPT_URL não configurada no Render. Configure o Webhook do Google Apps Script para espelhar as abas no Google Sheets.',
     };
   }
 
@@ -932,6 +962,7 @@ export async function exportPortfolioToElderSheet(
     return {
       ok: false,
       sheetName,
+      distributionSheetName,
       rowsExported: 0,
       exportedAt,
       error: 'Nenhum ativo disponível para exportar.',
@@ -956,9 +987,11 @@ export async function exportPortfolioToElderSheet(
         secret,
         source: 'investdash',
         sheetName,
+        distributionSheetName,
         exportedAt,
         summary: payload.summary,
         rows: payload.rows,
+        distribution: payload.distribution || { macro: [], meso: [], brokers: [], fixedIncomeByIndexer: [] },
       }),
       signal: AbortSignal.timeout(60_000),
     });
@@ -969,6 +1002,7 @@ export async function exportPortfolioToElderSheet(
       return {
         ok: false,
         sheetName,
+        distributionSheetName,
         rowsExported: 0,
         exportedAt,
         error: `Acesso recusado pelo Google Apps Script (HTTP ${resp.status}). Confirme que "Quem pode acessar" está como "Qualquer pessoa" e a URL termina em /exec.`,
@@ -979,6 +1013,7 @@ export async function exportPortfolioToElderSheet(
       return {
         ok: false,
         sheetName,
+        distributionSheetName,
         rowsExported: 0,
         exportedAt,
         error: `O Google Apps Script retornou HTML inesperado (HTTP ${resp.status}). Verifique se a implantação do App da Web está atualizada.`,
@@ -996,9 +1031,10 @@ export async function exportPortfolioToElderSheet(
       return {
         ok: false,
         sheetName,
+        distributionSheetName,
         rowsExported: 0,
         exportedAt,
-        error: parsed?.error || parsed?.message || `Falha ao exportar carteira (HTTP ${resp.status}).`,
+        error: parsed?.error || parsed?.message || `Falha ao espelhar carteira (HTTP ${resp.status}).`,
       };
     }
 
@@ -1006,6 +1042,7 @@ export async function exportPortfolioToElderSheet(
       return {
         ok: false,
         sheetName,
+        distributionSheetName,
         rowsExported: 0,
         exportedAt,
         error:
@@ -1017,32 +1054,35 @@ export async function exportPortfolioToElderSheet(
       return {
         ok: false,
         sheetName,
+        distributionSheetName,
         rowsExported: 0,
         exportedAt,
         error:
-          'O Apps Script respondeu sem confirmar a gravação da aba Carteira_InvestDash. Atualize o código doPost(e) no Apps Script e reimplante como Nova versão.',
+          'O Apps Script respondeu sem confirmar a gravação das abas espelho. Atualize o código doPost(e) no Apps Script e reimplante como Nova versão.',
       };
     }
 
     return {
       ok: true,
       sheetName: String(parsed?.sheetName || sheetName),
+      distributionSheetName: String(parsed?.distributionSheetName || distributionSheetName),
       rowsExported: Number(parsed?.rowsExported ?? payload.rows.length),
       exportedAt,
       message:
         parsed?.message ||
-        `${payload.rows.length} ativo(s) exportados com sucesso para a aba "${sheetName}"!`,
+        `Espelho atualizado (${payload.rows.length} ativos em "${sheetName}" + distribuição em "${distributionSheetName}")!`,
     };
   } catch (err: any) {
     const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
     return {
       ok: false,
       sheetName,
+      distributionSheetName,
       rowsExported: 0,
       exportedAt,
       error: isTimeout
         ? 'Tempo limite excedido (60s) ao gravar no Google Sheets. Tente novamente.'
-        : err?.message || 'Erro de rede ao exportar carteira para o Google Sheets.',
+        : err?.message || 'Erro de rede ao espelhar carteira para o Google Sheets.',
     };
   }
 }

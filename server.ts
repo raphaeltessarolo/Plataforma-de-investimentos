@@ -305,6 +305,10 @@ async function startServer() {
       res.setHeader('Cache-Control', 'no-store');
       const result = await exportPortfolioToElderSheet({
         sheetName: typeof req.body?.sheetName === 'string' ? req.body.sheetName : 'Carteira_InvestDash',
+        distributionSheetName:
+          typeof req.body?.distributionSheetName === 'string'
+            ? req.body.distributionSheetName
+            : 'Distribuicao_SmartAporte',
         exportedAt: typeof req.body?.exportedAt === 'string' ? req.body.exportedAt : new Date().toISOString(),
         summary: req.body?.summary || {
           totalPatrimonioBRL: 0,
@@ -315,15 +319,17 @@ async function startServer() {
           somaPesoIdealPct: 0,
         },
         rows: Array.isArray(req.body?.rows) ? req.body.rows : [],
+        distribution: req.body?.distribution || undefined,
       });
       return res.status(result.ok ? 200 : 400).json(result);
     } catch (err: any) {
       return res.status(500).json({
         ok: false,
         sheetName: 'Carteira_InvestDash',
+        distributionSheetName: 'Distribuicao_SmartAporte',
         rowsExported: 0,
         exportedAt: new Date().toISOString(),
-        error: err?.message || 'Erro ao exportar carteira para o Google Sheets.',
+        error: err?.message || 'Erro ao espelhar carteira para o Google Sheets.',
       });
     }
   });

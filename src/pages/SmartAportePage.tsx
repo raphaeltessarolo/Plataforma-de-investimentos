@@ -31,12 +31,15 @@ import {
   ElderRadarResponse,
   ElderRadarRow,
 } from '../types';
+import { useAuth } from '../contexts/AuthContext';
 import { usePortfolio } from '../contexts/PortfolioContext';
 import { useQuotes } from '../contexts/QuotesContext';
 import { useUI } from '../contexts/UIContext';
 import { useChatbot } from '../contexts/ChatbotContext';
 import { formatPercent } from '../utils/formatters';
 import { inferAssetSector } from '../utils/sectorCatalog';
+import { buildSheetsMirrorPayload } from '../utils/sheetsMirrorBuilder';
+import { markSheetsMirrorSignatureSynced } from '../components/SheetsMirrorSyncer';
 
 function normalizeTickerKey(raw: string): string {
   return raw.trim().toUpperCase().replace(/\.SA$/, '');
@@ -202,16 +205,18 @@ function inferCategoryFromTicker(raw: string): { category: AssetCategory; curren
 }
 
 export function SmartAportePage() {
+  const { user } = useAuth();
   const {
     assets,
     activePositions,
+    brokers,
     summary,
     settings,
     effectiveExchangeRate,
     upsertAsset,
     updateSettings,
   } = usePortfolio();
-  const { quotes, tesouroTitles, refreshQuotes } = useQuotes();
+  const { quotes, tesouroTitles, fixedIncomeRates, refreshQuotes } = useQuotes();
   const { maskCurrency, notify } = useUI();
   const { registerScreenContext } = useChatbot();
 
@@ -224,6 +229,9 @@ export function SmartAportePage() {
   const [blockElderProibido, setBlockElderProibido] = useState<boolean>(
     Boolean(targets.blockElderProibido)
   );
+  const [autoMirrorSheets, setAutoMirrorSheets] = useState<boolean>(
+    Boolean(targets.autoMirrorSheets)
+  );
   const [configTab, setConfigTab] = useState<'plan' | 'macro' | 'meso-micro'>('plan');
 
   // Keep local toggles synced when Firestore settings load asynchronously
@@ -231,7 +239,13 @@ export function SmartAportePage() {
     setOnlyBelowCeiling(Boolean(targets.onlyBelowCeiling));
     setAutoSyncElderCeilings(Boolean(targets.autoSyncElderCeilings));
     setBlockElderProibido(Boolean(targets.blockElderProibido));
-  }, [targets.onlyBelowCeiling, targets.autoSyncElderCeilings, targets.blockElderProibido]);
+    setAutoMirrorSheets(Boolean(targets.autoMirrorSheets));
+  }, [
+    targets.onlyBelowCeiling,
+    targets.autoSyncElderCeilings,
+    targets.blockElderProibido,
+    targets.autoMirrorSheets,
+  ]);
 
   // Elder Radar (Google Sheets) state
   const [elderRows, setElderRows] = useState<ElderRadarRow[]>([]);
@@ -472,111 +486,41 @@ export function SmartAportePage() {
     }
   };
 
-  // Export Consolidated Portfolio + Smart Aporte Ideal Weights to Dedicated Google Sheets Tab ("Carteira_InvestDash")
+  // Export Consolidated Portfolio + Smart Aporte 3-Level Distribution to Google Sheets (2 dedicated tabs)
   const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportPreviewTab, setExportPreviewTab] = useState<'assets' | 'distribution'>('assets');
   const [exportingSheets, setExportingSheets] = useState(false);
   const [exportError, setExportError] = useState('');
 
-  const portfolioExportData = useMemo(() => {
-    // Group ALL smartPositions (active + planned, all 6 classes) by category to compute structural Ideal %
-    const byCat = new Map<AssetCategory, typeof smartPositions>();
-    for (const pos of smartPositions) {
-      const arr = byCat.get(pos.asset.category) || [];
-      arr.push(pos);
-      byCat.set(pos.asset.category, arr);
-    }
-
-    const catOrder = new Map(CATEGORIES.map((c, idx) => [c, idx]));
-
-    const rows = smartPositions
-      .map((pos) => {
-        const cat = pos.asset.category;
-        const macroPct = Number(targets.macro[cat] || 0);
-        const catPeers = byCat.get(cat) || [];
-        const walletName = targets.assetWallets[pos.asset.id] || 'Geral';
-
-        const allBuckets = Array.from(
-          new Set(catPeers.map((p) => targets.assetWallets[p.asset.id] || 'Geral'))
-        );
-        const rawBucketWeight = (b: string) => {
-          if (b !== 'Geral' && targets.meso[b] !== undefined && Number(targets.meso[b]) > 0) {
-            return Number(targets.meso[b]);
-          }
-          return 100 / Math.max(1, allBuckets.length);
-        };
-        const sumBucketWeights = allBuckets.reduce((s, b) => s + rawBucketWeight(b), 0);
-        const normalizedWalletShare =
-          sumBucketWeights > 0 ? rawBucketWeight(walletName) / sumBucketWeights : 1;
-
-        const peersInBucket = catPeers.filter(
-          (p) => (targets.assetWallets[p.asset.id] || 'Geral') === walletName
-        );
-        const sumMicroBucket = peersInBucket.reduce(
-          (s, p) => s + Math.max(0, Number(targets.micro[p.asset.id] ?? 25)),
-          0
-        );
-        const myMicro = Math.max(0, Number(targets.micro[pos.asset.id] ?? 25));
-        const microWeight =
-          sumMicroBucket > 0 ? myMicro / sumMicroBucket : 1 / Math.max(1, peersInBucket.length);
-
-        const pesoIdealPct = Number((macroPct * normalizedWalletShare * microWeight).toFixed(2));
-        const pesoAtualPct = Number((pos.weightPercent || 0).toFixed(2));
-        const gapPp = Number((pesoAtualPct - pesoIdealPct).toFixed(2));
-        const ceilingVal = targets.ceilingPrices[pos.asset.id] ?? pos.asset.ceilingPrice;
-        const isSuspended =
-          ignoredSet.has(pos.asset.id) ||
-          suspendedCatSet.has(cat) ||
-          suspendedWalletSet.has(`${cat}::${walletName}`);
-
-        return {
-          assetId: pos.asset.id,
-          ticker: pos.asset.ticker,
-          nome: pos.asset.name || pos.asset.ticker,
-          status: pos.isPlannedOnly
-            ? ('Planejado (Smart Aporte)' as const)
-            : ('Em Carteira' as const),
-          classe: cat,
-          subcarteira: walletName,
-          moeda: pos.asset.currency,
-          quantidade: Number((pos.quantity || 0).toFixed(pos.asset.category === 'Cripto' ? 6 : 4)),
-          precoMedio: Number((pos.averagePrice || 0).toFixed(2)),
-          precoAtual: Number((pos.currentPriceOriginal || 0).toFixed(2)),
-          precoTeto: ceilingVal && ceilingVal > 0 ? Number(ceilingVal.toFixed(2)) : null,
-          valorAtualBRL: Number((pos.currentValueBRL || 0).toFixed(2)),
-          pesoAtualPct,
-          pesoIdealPct,
-          gapPp,
-          aporteSuspenso: isSuspended ? ('SIM' as const) : ('NÃO' as const),
-        };
-      })
-      .sort((a, b) => {
-        const ca = catOrder.get(a.classe as AssetCategory) ?? 99;
-        const cb = catOrder.get(b.classe as AssetCategory) ?? 99;
-        if (ca !== cb) return ca - cb;
-        if (a.subcarteira !== b.subcarteira) return a.subcarteira.localeCompare(b.subcarteira);
-        return b.pesoIdealPct - a.pesoIdealPct || a.ticker.localeCompare(b.ticker);
-      });
-
-    const emCarteira = rows.filter((r) => r.status === 'Em Carteira').length;
-    const planejados = rows.length - emCarteira;
-    const somaPesoIdealPct = Number(rows.reduce((s, r) => s + r.pesoIdealPct, 0).toFixed(2));
-
-    return {
-      rows,
-      summary: {
-        totalPatrimonioBRL: Number((summary.totalNetWorthBRL || 0).toFixed(2)),
-        usdBrl: Number((effectiveExchangeRate || 5.75).toFixed(4)),
-        totalAtivos: rows.length,
-        emCarteira,
-        planejados,
-        somaPesoIdealPct,
-      },
-    };
-  }, [smartPositions, targets, ignoredSet, suspendedCatSet, suspendedWalletSet, summary.totalNetWorthBRL, effectiveExchangeRate]);
+  const mirrorPayload = useMemo(
+    () =>
+      buildSheetsMirrorPayload({
+        assets,
+        activePositions,
+        brokers,
+        summary,
+        settings,
+        quotes,
+        tesouroTitles,
+        fixedIncomeRates,
+        effectiveExchangeRate,
+      }),
+    [
+      assets,
+      activePositions,
+      brokers,
+      summary,
+      settings,
+      quotes,
+      tesouroTitles,
+      fixedIncomeRates,
+      effectiveExchangeRate,
+    ]
+  );
 
   const handleExportPortfolioToSheets = async () => {
-    if (portfolioExportData.rows.length === 0) {
-      notify('Nenhum ativo disponível para exportar.', 'info');
+    if (mirrorPayload.rows.length === 0) {
+      notify('Nenhum ativo disponível para espelhar.', 'info');
       return;
     }
     setExportingSheets(true);
@@ -586,27 +530,30 @@ export function SmartAportePage() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          sheetName: 'Carteira_InvestDash',
+          sheetName: mirrorPayload.sheetName,
+          distributionSheetName: mirrorPayload.distributionSheetName,
           exportedAt: new Date().toISOString(),
-          summary: portfolioExportData.summary,
-          rows: portfolioExportData.rows.map(({ assetId: _id, ...rest }) => rest),
+          summary: mirrorPayload.summary,
+          rows: mirrorPayload.rows,
+          distribution: mirrorPayload.distribution,
         }),
       });
       const json = await resp.json();
       if (!resp.ok || !json?.ok) {
-        const msg = json?.error || 'Não foi possível exportar para o Google Sheets.';
+        const msg = json?.error || 'Não foi possível espelhar no Google Sheets.';
         setExportError(msg);
         notify(msg, 'error');
         return;
       }
+      markSheetsMirrorSignatureSynced(user?.uid, mirrorPayload.structuralSignature);
       notify(
         json.message ||
-          `${json.rowsExported || portfolioExportData.rows.length} ativos exportados para a aba "${json.sheetName || 'Carteira_InvestDash'}"!`,
+          `Espelho gravado (${json.rowsExported || mirrorPayload.rows.length} ativos em "${mirrorPayload.sheetName}" + "${mirrorPayload.distributionSheetName}")!`,
         'success'
       );
       setExportModalOpen(false);
     } catch (err: any) {
-      const msg = err?.message || 'Erro de rede ao exportar carteira para o Google Sheets.';
+      const msg = err?.message || 'Erro de rede ao espelhar carteira para o Google Sheets.';
       setExportError(msg);
       notify(msg, 'error');
     } finally {
@@ -1447,18 +1394,46 @@ export function SmartAportePage() {
               )}
             </button>
 
+            <label
+              className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                autoMirrorSheets
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                  : 'border-slate-200 bg-slate-50 text-slate-700'
+              }`}
+              title="Quando ligado, espelha automaticamente Carteira_InvestDash e Distribuicao_SmartAporte no Google Sheets ~15s após qualquer alteração em ativos, transações ou metas"
+            >
+              <input
+                type="checkbox"
+                checked={autoMirrorSheets}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setAutoMirrorSheets(checked);
+                  updateSettings({ targets: { ...targets, autoMirrorSheets: checked } });
+                  notify(
+                    checked
+                      ? 'Espelhamento automático no Google Sheets ativado (dispara 15s após alterações).'
+                      : 'Espelhamento automático no Google Sheets desativado.',
+                    'info'
+                  );
+                }}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600"
+              />
+              Auto-espelhar Sheets
+            </label>
+
             <button
               type="button"
               onClick={() => {
                 setExportError('');
+                setExportPreviewTab('assets');
                 setExportModalOpen(true);
               }}
-              disabled={portfolioExportData.rows.length === 0}
-              title="Exporta todos os ativos em carteira e planejados (com Preço Médio e % Ideal) para a nova aba Carteira_InvestDash no Google Sheets"
+              disabled={mirrorPayload.rows.length === 0}
+              title="Espelha todos os ativos (RV, Renda Fixa, Reserva, Qtd, Preço Médio) em Carteira_InvestDash e a distribuição 3 níveis em Distribuicao_SmartAporte"
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 shadow-2xs hover:border-teal-400 hover:bg-teal-50 hover:text-teal-900 disabled:opacity-50"
             >
               <FileSpreadsheet className="h-3.5 w-3.5 text-teal-600" />
-              Exportar p/ Sheets
+              Espelhar no Sheets
             </button>
           </div>
         </div>
@@ -2759,7 +2734,7 @@ export function SmartAportePage() {
         </div>
       )}
 
-      {/* Modal: Export Consolidated Portfolio & Ideal Weights to Google Sheets ("Carteira_InvestDash") */}
+      {/* Modal: Mirror Portfolio + Smart Aporte Distribution to 2 Google Sheets Tabs */}
       {exportModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
@@ -2774,11 +2749,12 @@ export function SmartAportePage() {
               <div>
                 <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
                   <FileSpreadsheet className="h-5 w-5 text-teal-600" />
-                  Exportar Carteira &amp; Metas para Google Sheets
+                  Espelhar Carteira &amp; Smart Aporte no Google Sheets
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  Grava todos os ativos em carteira e planejados (todas as classes) na aba dedicada{' '}
-                  <strong className="font-mono-num text-slate-800">Carteira_InvestDash</strong> — mantendo{' '}
+                  Grava 2 abas dedicadas:{' '}
+                  <strong className="font-mono-num text-slate-800">Carteira_InvestDash</strong> (todos os ativos, quantidades, preço médio e Renda Fixa) +{' '}
+                  <strong className="font-mono-num text-slate-800">Distribuicao_SmartAporte</strong> (Macro, Meso, Corretoras e Indexadores) — mantendo{' '}
                   <strong>Config</strong>, <strong>Radar_Elder</strong>, <strong>Fundamentos_3Anos</strong> e{' '}
                   <strong>Diario_Operacoes</strong> 100% intocadas.
                 </p>
@@ -2797,126 +2773,314 @@ export function SmartAportePage() {
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
                 <div className="text-[10px] font-semibold uppercase text-slate-500">Total de Ativos</div>
                 <div className="mt-0.5 font-mono-num text-sm font-bold text-slate-900">
-                  {portfolioExportData.summary.totalAtivos}{' '}
+                  {mirrorPayload.summary.totalAtivos}{' '}
                   <span className="font-sans text-[11px] font-normal text-slate-500">
-                    ({portfolioExportData.summary.emCarteira} carteira · {portfolioExportData.summary.planejados} planej.)
+                    ({mirrorPayload.summary.emCarteira} carteira · {mirrorPayload.summary.planejados} planej.)
                   </span>
                 </div>
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
                 <div className="text-[10px] font-semibold uppercase text-slate-500">Patrimônio Total</div>
                 <div className="mt-0.5 font-mono-num text-sm font-bold text-slate-900">
-                  {maskCurrency(portfolioExportData.summary.totalPatrimonioBRL)}
+                  {maskCurrency(mirrorPayload.summary.totalPatrimonioBRL)}
                 </div>
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
                 <div className="text-[10px] font-semibold uppercase text-slate-500">Soma Peso Ideal</div>
                 <div className="mt-0.5 font-mono-num text-sm font-bold text-teal-700">
-                  {formatPercent(portfolioExportData.summary.somaPesoIdealPct, 1)}
+                  {formatPercent(mirrorPayload.summary.somaPesoIdealPct, 1)}
                 </div>
               </div>
               <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2">
-                <div className="text-[10px] font-semibold uppercase text-emerald-700">Aba Destino</div>
-                <div className="mt-0.5 font-mono-num text-sm font-bold text-emerald-900">
-                  Carteira_InvestDash
+                <div className="text-[10px] font-semibold uppercase text-emerald-700">Abas Espelho</div>
+                <div className="mt-0.5 text-[11px] font-bold text-emerald-900">
+                  2 abas (essência Elder intocada)
                 </div>
               </div>
             </div>
 
+            {/* Preview Tab Switcher */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/60 px-6 py-2.5">
+              <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setExportPreviewTab('assets')}
+                  className={`rounded-md px-3 py-1 transition ${
+                    exportPreviewTab === 'assets'
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  Aba 1: Carteira_InvestDash ({mirrorPayload.previewRows.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExportPreviewTab('distribution')}
+                  className={`rounded-md px-3 py-1 transition ${
+                    exportPreviewTab === 'distribution'
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  Aba 2: Distribuicao_SmartAporte ({mirrorPayload.distribution.macro.length} classes ·{' '}
+                  {mirrorPayload.distribution.meso.length} subcarteiras)
+                </button>
+              </div>
+              <div className="text-[11px] text-slate-500">
+                Pronto para leitura completa da IA (Gemini)
+              </div>
+            </div>
+
             {/* Body */}
-            <div className="flex-1 overflow-y-auto p-5 space-y-3">
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
               {exportError && (
                 <div className="rounded-xl border border-red-200 bg-red-50 p-3.5 text-xs text-red-800">
                   <div className="flex items-center gap-1.5 font-bold">
                     <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
-                    Erro na exportação
+                    Erro no espelhamento
                   </div>
                   <p className="mt-1">{exportError}</p>
                 </div>
               )}
 
-              <div className="overflow-x-auto rounded-xl border border-slate-200">
-                <table className="w-full text-left text-xs tabular-nums">
-                  <thead className="border-b border-slate-200 bg-slate-50 text-[10px] uppercase text-slate-500">
-                    <tr>
-                      <th className="px-3 py-2.5">Ativo</th>
-                      <th className="px-3 py-2.5">Status</th>
-                      <th className="px-3 py-2.5">Classe / Subcarteira</th>
-                      <th className="px-3 py-2.5 text-right">Qtd.</th>
-                      <th className="px-3 py-2.5 text-right">Preço Médio</th>
-                      <th className="px-3 py-2.5 text-right">Preço Atual</th>
-                      <th className="px-3 py-2.5 text-right">Peso Atual</th>
-                      <th className="px-3 py-2.5 text-right">Peso Ideal</th>
-                      <th className="px-3 py-2.5 text-right">Gap</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {portfolioExportData.rows.map((row) => (
-                      <tr key={row.assetId} className="bg-white hover:bg-slate-50/60">
-                        <td className="px-3 py-2">
-                          <div className="flex items-center gap-1.5">
-                            <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono-num text-[11px] font-bold text-white">
-                              {row.ticker}
-                            </span>
-                            {row.aporteSuspenso === 'SIM' && (
-                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold text-amber-900">
-                                Suspenso
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="px-3 py-2">
-                          <span
-                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                              row.status === 'Em Carteira'
-                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                                : 'bg-teal-50 text-teal-800 border border-teal-200'
-                            }`}
-                          >
-                            {row.status === 'Em Carteira' ? 'Em Carteira' : 'Planejado'}
-                          </span>
-                        </td>
-                        <td className="px-3 py-2 text-slate-700">
-                          <span className="font-semibold">{row.classe}</span>
-                          <span className="text-slate-400"> · {row.subcarteira}</span>
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono-num text-slate-700">
-                          {row.quantidade > 0 ? row.quantidade.toLocaleString('pt-BR') : '0'}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono-num font-semibold text-slate-900">
-                          {row.precoMedio > 0 ? maskCurrency(row.precoMedio, row.moeda) : '—'}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono-num text-slate-600">
-                          {row.precoAtual > 0 ? maskCurrency(row.precoAtual, row.moeda) : '—'}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono-num text-slate-600">
-                          {formatPercent(row.pesoAtualPct, 2)}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono-num font-bold text-teal-700">
-                          {formatPercent(row.pesoIdealPct, 2)}
-                        </td>
-                        <td
-                          className={`px-3 py-2 text-right font-mono-num font-semibold ${
-                            row.gapPp < -0.5
-                              ? 'text-teal-700'
-                              : row.gapPp > 0.5
-                              ? 'text-amber-700'
-                              : 'text-slate-500'
-                          }`}
-                        >
-                          {row.gapPp > 0 ? `+${row.gapPp.toFixed(2)}` : row.gapPp.toFixed(2)} p.p.
-                        </td>
+              {exportPreviewTab === 'assets' ? (
+                <div className="overflow-x-auto rounded-xl border border-slate-200">
+                  <table className="w-full text-left text-xs tabular-nums">
+                    <thead className="border-b border-slate-200 bg-slate-50 text-[10px] uppercase text-slate-500">
+                      <tr>
+                        <th className="px-3 py-2.5">Ativo</th>
+                        <th className="px-3 py-2.5">Status</th>
+                        <th className="px-3 py-2.5">Classe / Subcarteira</th>
+                        <th className="px-3 py-2.5 text-right">Qtd.</th>
+                        <th className="px-3 py-2.5 text-right">Preço Médio</th>
+                        <th className="px-3 py-2.5 text-right">Valor Atual (R$)</th>
+                        <th className="px-3 py-2.5 text-right">Peso Atual → Ideal</th>
+                        <th className="px-3 py-2.5">Renda Fixa / Detalhe</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {mirrorPayload.previewRows.map((row) => (
+                        <tr key={row.assetId} className="bg-white hover:bg-slate-50/60">
+                          <td className="px-3 py-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono-num text-[11px] font-bold text-white">
+                                {row.ticker}
+                              </span>
+                              {row.aporteSuspenso === 'SIM' && (
+                                <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold text-amber-900">
+                                  Suspenso
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2">
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                row.status === 'Em Carteira'
+                                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                  : 'bg-teal-50 text-teal-800 border border-teal-200'
+                              }`}
+                            >
+                              {row.status === 'Em Carteira' ? 'Em Carteira' : 'Planejado'}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 text-slate-700">
+                            <span className="font-semibold">{row.classe}</span>
+                            <span className="text-slate-400"> · {row.subcarteira}</span>
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono-num text-slate-700">
+                            {row.quantidade > 0 ? row.quantidade.toLocaleString('pt-BR') : '0'}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono-num font-semibold text-slate-900">
+                            {row.precoMedio > 0 ? maskCurrency(row.precoMedio, row.moeda) : '—'}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono-num text-slate-700">
+                            {row.valorAtualBRL > 0 ? maskCurrency(row.valorAtualBRL) : '—'}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono-num">
+                            <span className="text-slate-500">{formatPercent(row.pesoAtualPct, 1)}</span>
+                            <span className="mx-1 text-slate-300">→</span>
+                            <span className="font-bold text-teal-700">{formatPercent(row.pesoIdealPct, 1)}</span>
+                          </td>
+                          <td className="px-3 py-2 text-[11px] text-slate-500">
+                            {row.indexadorTaxa ? (
+                              <span>
+                                <strong className="text-slate-700">{row.indexadorTaxa}</strong>
+                                {row.vencimento ? ` · Venc. ${row.vencimento}` : ''}
+                                {row.isentoIR === 'SIM' ? ' · Isento IR' : ''}
+                              </span>
+                            ) : (
+                              <span>{row.corretoras !== '—' ? row.corretoras : '—'}</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {/* Macro Table */}
+                  <div className="overflow-x-auto rounded-xl border border-slate-200">
+                    <div className="border-b border-slate-200 bg-slate-50 px-3.5 py-2 text-[11px] font-bold uppercase text-slate-700">
+                      Bloco 1 — Distribuição Macro (Classes de Ativo)
+                    </div>
+                    <table className="w-full text-left text-xs tabular-nums">
+                      <thead className="border-b border-slate-100 bg-white text-[10px] uppercase text-slate-400">
+                        <tr>
+                          <th className="px-3 py-2">Classe</th>
+                          <th className="px-3 py-2 text-right">Ativos</th>
+                          <th className="px-3 py-2 text-right">Valor Atual (R$)</th>
+                          <th className="px-3 py-2 text-right">Peso Atual</th>
+                          <th className="px-3 py-2 text-right">Meta Macro</th>
+                          <th className="px-3 py-2 text-right">Gap</th>
+                          <th className="px-3 py-2 text-right">Falta / Sobra (R$)</th>
+                          <th className="px-3 py-2">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {mirrorPayload.distribution.macro.map((m) => (
+                          <tr key={m.classe} className="bg-white">
+                            <td className="px-3 py-2 font-semibold text-slate-800">{m.classe}</td>
+                            <td className="px-3 py-2 text-right font-mono-num text-slate-600">{m.qtdAtivos}</td>
+                            <td className="px-3 py-2 text-right font-mono-num text-slate-800">
+                              {maskCurrency(m.valorAtualBRL)}
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono-num text-slate-600">
+                              {formatPercent(m.pesoAtualPct, 1)}
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono-num font-bold text-teal-700">
+                              {formatPercent(m.metaMacroPct, 1)}
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono-num">
+                              {m.gapPp > 0 ? `+${m.gapPp.toFixed(1)}` : m.gapPp.toFixed(1)} p.p.
+                            </td>
+                            <td
+                              className={`px-3 py-2 text-right font-mono-num font-semibold ${
+                                m.faltaSobraBRL < 0 ? 'text-teal-700' : 'text-amber-700'
+                              }`}
+                            >
+                              {m.faltaSobraBRL >= 0 ? '+' : ''}
+                              {maskCurrency(m.faltaSobraBRL)}
+                            </td>
+                            <td className="px-3 py-2">
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                  m.status === 'Suspensa'
+                                    ? 'bg-amber-100 text-amber-900'
+                                    : 'bg-emerald-50 text-emerald-700'
+                                }`}
+                              >
+                                {m.status}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Meso Table */}
+                  {mirrorPayload.distribution.meso.length > 0 && (
+                    <div className="overflow-x-auto rounded-xl border border-slate-200">
+                      <div className="border-b border-slate-200 bg-slate-50 px-3.5 py-2 text-[11px] font-bold uppercase text-slate-700">
+                        Bloco 2 — Distribuição Meso (Subcarteiras)
+                      </div>
+                      <table className="w-full text-left text-xs tabular-nums">
+                        <thead className="border-b border-slate-100 bg-white text-[10px] uppercase text-slate-400">
+                          <tr>
+                            <th className="px-3 py-2">Classe › Subcarteira</th>
+                            <th className="px-3 py-2 text-right">Ativos</th>
+                            <th className="px-3 py-2 text-right">Valor Atual</th>
+                            <th className="px-3 py-2 text-right">Meta Meso</th>
+                            <th className="px-3 py-2 text-right">Global Atual → Meta</th>
+                            <th className="px-3 py-2">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {mirrorPayload.distribution.meso.map((w) => (
+                            <tr key={`${w.classe}::${w.subcarteira}`} className="bg-white">
+                              <td className="px-3 py-2 font-semibold text-slate-800">
+                                {w.classe} <span className="text-slate-400">› {w.subcarteira}</span>
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono-num text-slate-600">{w.qtdAtivos}</td>
+                              <td className="px-3 py-2 text-right font-mono-num text-slate-800">
+                                {maskCurrency(w.valorAtualBRL)}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono-num text-slate-600">
+                                {formatPercent(w.metaMesoPct, 1)}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono-num">
+                                {formatPercent(w.pesoGlobalAtualPct, 1)} →{' '}
+                                <span className="font-bold text-teal-700">{formatPercent(w.metaGlobalPct, 1)}</span>
+                              </td>
+                              <td className="px-3 py-2">
+                                <span
+                                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                    w.status === 'Suspensa'
+                                      ? 'bg-amber-100 text-amber-900'
+                                      : 'bg-emerald-50 text-emerald-700'
+                                  }`}
+                                >
+                                  {w.status}
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {/* Brokers + Fixed Income by Indexer */}
+                  <div className="grid gap-4 md:grid-cols-2">
+                    <div className="overflow-hidden rounded-xl border border-slate-200">
+                      <div className="border-b border-slate-200 bg-slate-50 px-3.5 py-2 text-[11px] font-bold uppercase text-slate-700">
+                        Bloco 3A — Por Corretora ({mirrorPayload.distribution.brokers.length})
+                      </div>
+                      <div className="divide-y divide-slate-100 text-xs">
+                        {mirrorPayload.distribution.brokers.map((b) => (
+                          <div key={b.corretora} className="flex items-center justify-between px-3.5 py-2">
+                            <span className="font-semibold text-slate-800">{b.corretora}</span>
+                            <span className="font-mono-num text-slate-700">
+                              {maskCurrency(b.valorAtualBRL)} ({formatPercent(b.pesoPct, 1)})
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="overflow-hidden rounded-xl border border-slate-200">
+                      <div className="border-b border-slate-200 bg-slate-50 px-3.5 py-2 text-[11px] font-bold uppercase text-slate-700">
+                        Bloco 3B — Renda Fixa por Indexador ({mirrorPayload.distribution.fixedIncomeByIndexer.length})
+                      </div>
+                      <div className="divide-y divide-slate-100 text-xs">
+                        {mirrorPayload.distribution.fixedIncomeByIndexer.length === 0 ? (
+                          <div className="px-3.5 py-3 text-slate-400">Nenhum título de Renda Fixa ativo.</div>
+                        ) : (
+                          mirrorPayload.distribution.fixedIncomeByIndexer.map((rf) => (
+                            <div key={rf.indexador} className="flex items-center justify-between px-3.5 py-2">
+                              <span className="font-semibold text-slate-800">
+                                {rf.indexador}{' '}
+                                <span className="font-normal text-slate-400">({rf.qtdTitulos})</span>
+                              </span>
+                              <span className="font-mono-num text-slate-700">
+                                {maskCurrency(rf.valorAtualBRL)} ({formatPercent(rf.pesoNaRendaFixaPct, 1)} RF)
+                              </span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Footer */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-6 py-3.5">
               <div className="text-[11px] text-slate-500">
-                Inclui 15 colunas completas (Preço Médio, Preço Teto, Valor Atual em R$, Peso Atual, Peso Ideal, Gap e Aporte Suspenso).
+                27 colunas na Aba 1 (Qtd, Preço Médio, Lucro, Dividendos, Metas e Renda Fixa) + 4 blocos estruturados na Aba 2.
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -2930,18 +3094,18 @@ export function SmartAportePage() {
                 <button
                   type="button"
                   onClick={handleExportPortfolioToSheets}
-                  disabled={exportingSheets || portfolioExportData.rows.length === 0}
+                  disabled={exportingSheets || mirrorPayload.rows.length === 0}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-4 py-2 text-xs font-bold text-white shadow-2xs hover:bg-teal-700 disabled:opacity-50"
                 >
                   {exportingSheets ? (
                     <>
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      Gravando no Google Sheets...
+                      Espelhando 2 abas no Google Sheets...
                     </>
                   ) : (
                     <>
                       <UploadCloud className="h-4 w-4" />
-                      Exportar {portfolioExportData.rows.length} Ativos para Carteira_InvestDash
+                      Espelhar {mirrorPayload.rows.length} Ativos + Distribuição
                     </>
                   )}
                 </button>

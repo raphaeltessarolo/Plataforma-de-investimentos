@@ -100,6 +100,7 @@ export interface RebalanceTargets {
   onlyBelowCeiling: boolean;
   autoSyncElderCeilings?: boolean;
   blockElderProibido?: boolean;
+  autoMirrorSheets?: boolean;
 }
 
 export interface UserSettings {

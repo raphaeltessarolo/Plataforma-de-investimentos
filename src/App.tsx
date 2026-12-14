@@ -7,6 +7,7 @@ import { PortfolioProvider } from './contexts/PortfolioContext';
 import { ChatbotProvider } from './contexts/ChatbotContext';
 import { Layout } from './components/Layout';
 import { FirebaseConnectModal } from './components/FirebaseConnectModal';
+import { SheetsMirrorSyncer } from './components/SheetsMirrorSyncer';
 import { DashboardPage } from './pages/DashboardPage';
 import { SectorComparisonPage } from './pages/SectorComparisonPage';
 import { AIAdvisorPage } from './pages/AIAdvisorPage';
@@ -148,6 +149,7 @@ function AuthenticatedShell() {
 
   return (
     <PortfolioProvider>
+      <SheetsMirrorSyncer />
       <ChatbotProvider>
         <Layout>
           <ActivePageRouter />
