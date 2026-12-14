@@ -2752,11 +2752,9 @@ export function SmartAportePage() {
                   Espelhar Carteira &amp; Smart Aporte no Google Sheets
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  Grava 2 abas dedicadas:{' '}
-                  <strong className="font-mono-num text-slate-800">Carteira_InvestDash</strong> (todos os ativos, quantidades, preço médio e Renda Fixa) +{' '}
-                  <strong className="font-mono-num text-slate-800">Distribuicao_SmartAporte</strong> (Macro, Meso, Corretoras e Indexadores) — mantendo{' '}
-                  <strong>Config</strong>, <strong>Radar_Elder</strong>, <strong>Fundamentos_3Anos</strong> e{' '}
-                  <strong>Diario_Operacoes</strong> 100% intocadas.
+                  Grava <strong className="font-mono-num text-slate-800">Carteira_InvestDash</strong> (todos os ativos, Qtd., Preço Médio e Renda Fixa) +{' '}
+                  <strong className="font-mono-num text-slate-800">Distribuicao_SmartAporte</strong> (Macro, Meso, Corretoras e Indexadores), sincroniza automaticamente os ativos de Renda Variável em carteira na aba{' '}
+                  <strong>Radar_Elder</strong> e adiciona novos ativos comprados na aba <strong>Config</strong> — preservando intactos os ativos que você não possui.
                 </p>
               </div>
               <button

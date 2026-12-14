@@ -988,6 +988,8 @@ export async function exportPortfolioToElderSheet(
         source: 'investdash',
         sheetName,
         distributionSheetName,
+        syncRadarElder: true,
+        addNewRvToConfig: true,
         exportedAt,
         summary: payload.summary,
         rows: payload.rows,
@@ -1070,7 +1072,7 @@ export async function exportPortfolioToElderSheet(
       exportedAt,
       message:
         parsed?.message ||
-        `Espelho atualizado (${payload.rows.length} ativos em "${sheetName}" + distribuição em "${distributionSheetName}")!`,
+        `Espelho atualizado (${payload.rows.length} ativos em "${sheetName}" + "${distributionSheetName}" + vínculo com Radar_Elder)!`,
     };
   } catch (err: any) {
     const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
