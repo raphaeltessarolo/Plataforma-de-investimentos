@@ -572,13 +572,27 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[InvestDash] Server listening on http://localhost:${PORT} (${isProd ? 'production' : 'development'})`);
-    // Background warm-up of official Tesouro Transparente CSV & BCB rates
-    fetchTesouroDiretoTitles().catch(() => {});
-    fetchBCBFixedIncomeRates().catch(() => {});
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[InvestDash] Server listening on http://0.0.0.0:${PORT} (${isProd ? 'production' : 'development'})`);
+    // Delay background warm-up so Render healthcheck (/api/health) passes immediately on cold start
+    setTimeout(() => {
+      fetchBCBFixedIncomeRates().catch((e) => console.warn('[Warmup BCB]', e?.message || e));
+      fetchTesouroDiretoTitles().catch((e) => console.warn('[Warmup Tesouro]', e?.message || e));
+    }, 8_000);
   });
+
+  // Render.com official recommendation to prevent intermittent 502 Bad Gateway on Node.js
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[InvestDash] Unhandled Promise Rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[InvestDash] Uncaught Exception:', err);
+});
 
 startServer().catch((err) => {
   console.error('[InvestDash] Fatal startup error:', err);

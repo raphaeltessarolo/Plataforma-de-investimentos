@@ -480,8 +480,6 @@ async function downloadAndParseTesouroCSV(): Promise<any[]> {
     clearTimeout(timer);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 
-    const text = await resp.text();
-    const lines = text.split(/\r?\n/);
     const latestByKey = new Map<string, any>();
 
     const toISO = (br: string) => {
@@ -490,11 +488,16 @@ async function downloadAndParseTesouroCSV(): Promise<any[]> {
     };
     const toNum = (s: string) => parseFloat(String(s || '0').replace(',', '.')) || 0;
 
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i];
-      if (!line) continue;
+    let isFirstLine = true;
+    const processLine = (rawLine: string) => {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (isFirstLine) {
+        isFirstLine = false;
+        return;
+      }
+      if (!line) return;
       const cols = line.split(';');
-      if (cols.length < 7) continue;
+      if (cols.length < 7) return;
 
       const [tipo, venc, dataBase, taxaCompra, taxaVenda, puCompra, puVenda] = cols;
       const maturityDate = toISO(venc);
@@ -534,6 +537,33 @@ async function downloadAndParseTesouroCSV(): Promise<any[]> {
           baseDate,
           source: 'Tesouro Transparente',
         });
+      }
+    };
+
+    // Stream chunk-by-chunk so the ~25MB historical CSV never spikes Render's 512MB RAM limit
+    if (resp.body && typeof resp.body.getReader === 'function') {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let remainder = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = remainder + decoder.decode(value, { stream: true });
+        let start = 0;
+        let idx = chunk.indexOf('\n', start);
+        while (idx !== -1) {
+          processLine(chunk.slice(start, idx));
+          start = idx + 1;
+          idx = chunk.indexOf('\n', start);
+        }
+        remainder = chunk.slice(start);
+      }
+      const tail = remainder + decoder.decode();
+      if (tail) processLine(tail);
+    } else {
+      const text = await resp.text();
+      for (const line of text.split(/\r?\n/)) {
+        processLine(line);
       }
     }
 
