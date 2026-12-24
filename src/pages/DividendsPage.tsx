@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import Papa from 'papaparse';
 import {
@@ -9,18 +9,44 @@ import {
   YAxis,
   CartesianGrid,
   Tooltip,
+  Legend,
 } from 'recharts';
-import { Plus, Trash2, Upload, Sparkles, CalendarClock, Loader2 } from 'lucide-react';
+import {
+  Plus,
+  Trash2,
+  Upload,
+  Sparkles,
+  CalendarClock,
+  Loader2,
+  ChevronDown,
+  ChevronRight,
+  Search,
+  Wallet,
+  Award,
+  Filter,
+  X,
+} from 'lucide-react';
 import { DividendType } from '../types';
 import { usePortfolio } from '../contexts/PortfolioContext';
 import { useUI } from '../contexts/UIContext';
-import { daysBetween, formatDateBR, todayISO } from '../utils/formatters';
+import { daysBetween, formatDateBR, formatPercent, todayISO } from '../utils/formatters';
 import {
   DividendCandidate,
   findDuplicateDividendIds,
   reconcileAutoDividends,
   reconcileImportedDividends,
 } from '../utils/dividendDedupe';
+import {
+  buildReceivedByAssetSummary,
+  ReceivedPeriodFilter,
+  ReceivedSortBy,
+} from '../utils/dividendSummary';
+
+const SOURCE_LABELS: Record<string, string> = {
+  auto: 'Automático',
+  import: 'Planilha',
+  manual: 'Manual',
+};
 
 export function DividendsPage() {
   const {
@@ -43,7 +69,18 @@ export function DividendsPage() {
   const [value, setValue] = useState('');
   const [capturing, setCapturing] = useState(false);
   const [cleaningDups, setCleaningDups] = useState(false);
+
+  // Filters for "Recebidos por Ativo"
+  const [receivedPeriod, setReceivedPeriod] = useState<ReceivedPeriodFilter>('all');
+  const [receivedCategory, setReceivedCategory] = useState<string>('all');
+  const [receivedSearch, setReceivedSearch] = useState('');
+  const [receivedSort, setReceivedSort] = useState<ReceivedSortBy>('total_desc');
+  const [expandedAssetIds, setExpandedAssetIds] = useState<Record<string, boolean>>({});
+
+  // Filters for full ledger table
   const [filterMode, setFilterMode] = useState<'all' | 'received' | 'future'>('all');
+  const [tableAssetFilter, setTableAssetFilter] = useState<string>('all');
+  const ledgerRef = useRef<HTMLDivElement | null>(null);
 
   const assetMap = useMemo(() => new Map(assets.map((a) => [a.id, a])), [assets]);
   const today = todayISO();
@@ -71,6 +108,38 @@ export function DividendsPage() {
     [dividends, today]
   );
 
+  const receivedByAsset = useMemo(
+    () =>
+      buildReceivedByAssetSummary({
+        dividends,
+        assets,
+        activePositions,
+        todayIso: today,
+        period: receivedPeriod,
+        categoryFilter: receivedCategory,
+        searchQuery: receivedSearch,
+        sortBy: receivedSort,
+      }),
+    [dividends, assets, activePositions, today, receivedPeriod, receivedCategory, receivedSearch, receivedSort]
+  );
+
+  const topPayersChart = useMemo(
+    () =>
+      receivedByAsset.items.slice(0, 8).map((item) => ({
+        ticker: item.ticker,
+        total: Number(item.totalReceived.toFixed(2)),
+        sharePct: Number(item.sharePct.toFixed(1)),
+      })),
+    [receivedByAsset.items]
+  );
+
+  const assetsWithDividends = useMemo(() => {
+    const ids = new Set(dividends.map((d) => d.asset_id));
+    return Array.from(ids)
+      .map((id) => ({ id, ticker: assetMap.get(id)?.ticker || id }))
+      .sort((a, b) => a.ticker.localeCompare(b.ticker));
+  }, [dividends, assetMap]);
+
   const history = useMemo(() => {
     const base =
       filterMode === 'future'
@@ -78,23 +147,34 @@ export function DividendsPage() {
         : filterMode === 'received'
         ? receivedList.slice().sort((a, b) => b.date.localeCompare(a.date))
         : dividends.slice().sort((a, b) => b.date.localeCompare(a.date));
-    return base;
-  }, [dividends, upcoming, receivedList, filterMode]);
+    if (tableAssetFilter === 'all') return base;
+    return base.filter((d) => d.asset_id === tableAssetFilter);
+  }, [dividends, upcoming, receivedList, filterMode, tableAssetFilter]);
+
+  const historyTotal = useMemo(
+    () => history.reduce((s, d) => s + d.value, 0),
+    [history]
+  );
 
   const monthlyChart = useMemo(() => {
-    const map = new Map<string, number>();
+    const map = new Map<string, { received: number; future: number }>();
     for (const d of dividends) {
       const ym = d.date.slice(0, 7);
-      map.set(ym, (map.get(ym) || 0) + d.value);
+      const entry = map.get(ym) || { received: 0, future: 0 };
+      if (d.date > today) entry.future += d.value;
+      else entry.received += d.value;
+      map.set(ym, entry);
     }
     return Array.from(map.entries())
       .sort(([a], [b]) => a.localeCompare(b))
       .slice(-12)
-      .map(([ym, total]) => ({
+      .map(([ym, vals]) => ({
         month: ym.slice(5, 7) + '/' + ym.slice(2, 4),
-        total: Number(total.toFixed(2)),
+        received: Number(vals.received.toFixed(2)),
+        future: Number(vals.future.toFixed(2)),
+        total: Number((vals.received + vals.future).toFixed(2)),
       }));
-  }, [dividends]);
+  }, [dividends, today]);
 
   const totalReceived = useMemo(
     () => receivedList.reduce((s, d) => s + d.value, 0),
@@ -104,6 +184,16 @@ export function DividendsPage() {
     () => upcoming.reduce((s, d) => s + d.value, 0),
     [upcoming]
   );
+
+  const toggleAssetExpand = (id: string) => {
+    setExpandedAssetIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const handleJumpToLedger = (targetAssetId: string) => {
+    setFilterMode('received');
+    setTableAssetFilter(targetAssetId);
+    ledgerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -418,7 +508,10 @@ export function DividendsPage() {
       {/* Monthly Chart + Upcoming Agenda */}
       <div className="grid gap-5 lg:grid-cols-3">
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs lg:col-span-2">
-          <h2 className="mb-3 text-sm font-bold text-slate-900">Evolução Mensal de Proventos</h2>
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-slate-900">Evolução Mensal de Proventos</h2>
+            <span className="text-[11px] text-slate-500">Últimos 12 meses (Recebidos vs Futuros)</span>
+          </div>
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={monthlyChart}>
@@ -426,7 +519,9 @@ export function DividendsPage() {
                 <XAxis dataKey="month" tick={{ fontSize: 11, fill: '#64748b' }} />
                 <YAxis tick={{ fontSize: 11, fill: '#64748b' }} tickFormatter={(v) => (hideValues ? '••' : `R$${v}`)} />
                 <Tooltip formatter={(val: any) => maskCurrency(Number(val))} />
-                <Bar dataKey="total" name="Proventos" fill="#0f766e" radius={[6, 6, 0, 0]} />
+                <Legend wrapperStyle={{ fontSize: '11px' }} />
+                <Bar dataKey="received" name="Recebidos" stackId="prov" fill="#0f766e" radius={[0, 0, 0, 0]} />
+                <Bar dataKey="future" name="Provisionados (Futuros)" stackId="prov" fill="#38bdf8" radius={[6, 6, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -492,6 +587,364 @@ export function DividendsPage() {
         </div>
       </div>
 
+      {/* NEW: Proventos Recebidos por Ativo (Discriminação Completa) */}
+      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
+        <div className="border-b border-slate-200 px-5 py-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <Wallet className="h-4 w-4 text-emerald-600" />
+                <h2 className="text-sm font-bold text-slate-900">Proventos Recebidos por Ativo</h2>
+                {receivedByAsset.items.length > 0 && (
+                  <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
+                    {receivedByAsset.items.length} ativo(s)
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                Discriminação do total já recebido por ativo · Clique em qualquer ativo para expandir todos os pagamentos
+              </p>
+            </div>
+
+            <div className="text-right">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                Recebido no período
+              </div>
+              <div className="font-mono-num text-lg font-bold text-emerald-700">
+                {maskCurrency(receivedByAsset.totalReceivedPeriod)}
+              </div>
+              <div className="text-[11px] text-slate-500">
+                {receivedByAsset.totalPaymentsPeriod} pagamento(s) efetivado(s)
+              </div>
+            </div>
+          </div>
+
+          {/* Period Pills + Search / Category / Sort */}
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-[11px] font-semibold">
+              {(
+                [
+                  { id: 'all', label: 'Tudo' },
+                  { id: '12m', label: '12M' },
+                  { id: '6m', label: '6M' },
+                  { id: 'month', label: 'Mês Atual' },
+                ] as Array<{ id: ReceivedPeriodFilter; label: string }>
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setReceivedPeriod(opt.id)}
+                  className={`rounded-md px-2.5 py-1 transition ${
+                    receivedPeriod === opt.id
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+              {receivedByAsset.availableYears.slice(0, 4).map((yr) => {
+                const yrKey = `year:${yr}` as ReceivedPeriodFilter;
+                return (
+                  <button
+                    key={yrKey}
+                    type="button"
+                    onClick={() => setReceivedPeriod(yrKey)}
+                    className={`rounded-md px-2.5 py-1 transition ${
+                      receivedPeriod === yrKey
+                        ? 'bg-white text-emerald-800 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {yr}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={receivedSearch}
+                  onChange={(e) => setReceivedSearch(e.target.value)}
+                  placeholder="Buscar ativo..."
+                  className="w-36 rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-7 text-xs text-slate-800 placeholder:text-slate-400 focus:border-teal-500 focus:bg-white focus:outline-none sm:w-44"
+                />
+                {receivedSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setReceivedSearch('')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                    aria-label="Limpar busca"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+
+              {receivedByAsset.availableCategories.length > 1 && (
+                <select
+                  value={receivedCategory}
+                  onChange={(e) => setReceivedCategory(e.target.value)}
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-teal-500 focus:outline-none"
+                >
+                  <option value="all">Todas as classes</option>
+                  {receivedByAsset.availableCategories.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <select
+                value={receivedSort}
+                onChange={(e) => setReceivedSort(e.target.value as ReceivedSortBy)}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-teal-500 focus:outline-none"
+              >
+                <option value="total_desc">Maior valor recebido</option>
+                <option value="yoc_desc">Maior retorno s/ custo</option>
+                <option value="recent">Pagamento mais recente</option>
+                <option value="count_desc">Mais pagamentos</option>
+                <option value="ticker_asc">Ordem alfabética (A-Z)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        {receivedByAsset.items.length === 0 ? (
+          <div className="px-5 py-10 text-center text-xs text-slate-500">
+            Nenhum provento recebido encontrado para os filtros selecionados.
+            {receivedList.length === 0 && (
+              <span>
+                {' '}
+                Clique em <strong>Capturar Proventos</strong> ou <strong>Importar Excel / CSV</strong> para carregar seu histórico.
+              </span>
+            )}
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {/* Top Payers Horizontal Bar Chart (shown when >= 2 assets) */}
+            {topPayersChart.length >= 2 && (
+              <div className="bg-slate-50/50 px-5 py-4">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                    <Award className="h-3.5 w-3.5 text-teal-600" />
+                    Maiores Pagadores no Período (Top {topPayersChart.length})
+                  </div>
+                  <span className="text-[11px] text-slate-500">Total líquido já recebido</span>
+                </div>
+                <div style={{ height: Math.max(150, topPayersChart.length * 32 + 24) }}>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      data={topPayersChart}
+                      layout="vertical"
+                      margin={{ top: 4, right: 24, left: 8, bottom: 4 }}
+                    >
+                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" horizontal={false} />
+                      <XAxis
+                        type="number"
+                        tick={{ fontSize: 11, fill: '#64748b' }}
+                        tickFormatter={(v) => (hideValues ? '••' : `R$${v}`)}
+                      />
+                      <YAxis
+                        type="category"
+                        dataKey="ticker"
+                        width={68}
+                        tick={{ fontSize: 11, fill: '#0f172a', fontWeight: 700 }}
+                      />
+                      <Tooltip
+                        formatter={(val: any, _name: any, item: any) => [
+                          `${maskCurrency(Number(val))} (${formatPercent(item?.payload?.sharePct || 0, 1)})`,
+                          'Total Recebido',
+                        ]}
+                      />
+                      <Bar dataKey="total" name="Recebido" fill="#0d9488" radius={[0, 6, 6, 0]} barSize={18} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+            )}
+
+            {/* Expandable Per-Asset Received List */}
+            {receivedByAsset.items.map((item) => {
+              const isExpanded = Boolean(expandedAssetIds[item.assetId]);
+              const typeEntries = (['Dividendo', 'JCP', 'Rendimento'] as DividendType[]).filter(
+                (t) => item.byType[t] > 0
+              );
+
+              return (
+                <div key={item.assetId} className="transition-colors">
+                  <button
+                    type="button"
+                    onClick={() => toggleAssetExpand(item.assetId)}
+                    className="flex w-full flex-col gap-2.5 px-5 py-3.5 text-left hover:bg-slate-50 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-slate-400">
+                          {isExpanded ? (
+                            <ChevronDown className="h-4 w-4 text-teal-600" />
+                          ) : (
+                            <ChevronRight className="h-4 w-4" />
+                          )}
+                        </span>
+                        <span className="font-mono-num text-sm font-bold text-slate-900">{item.ticker}</span>
+                        <span className="truncate text-xs text-slate-500 max-w-[200px] sm:max-w-[260px]">
+                          {item.name}
+                        </span>
+                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">
+                          {item.category}
+                        </span>
+                        {!item.inPortfolio && (
+                          <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-700">
+                            Posição encerrada
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Share progress bar + metadata */}
+                      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 pl-6 text-[11px] text-slate-500">
+                        <div className="flex items-center gap-2">
+                          <div className="h-1.5 w-24 overflow-hidden rounded-full bg-slate-100">
+                            <div
+                              className="h-full rounded-full bg-teal-600"
+                              style={{ width: `${Math.min(100, Math.max(2, item.sharePct))}%` }}
+                            />
+                          </div>
+                          <span className="font-mono-num font-semibold text-slate-700">
+                            {formatPercent(item.sharePct, 1)}
+                          </span>
+                        </div>
+
+                        <span>
+                          <strong className="text-slate-700">{item.paymentCount}</strong> pagamento(s)
+                        </span>
+
+                        <span>
+                          Último:{' '}
+                          <strong className="font-mono-num text-slate-700">
+                            {formatDateBR(item.lastPaymentDate)}
+                          </strong>{' '}
+                          ({maskCurrency(item.lastPaymentValue)})
+                        </span>
+
+                        {item.yieldOnCostPct !== null && (
+                          <span
+                            title="Total recebido no período dividido pelo custo total atual na carteira"
+                            className="rounded-md bg-emerald-50 px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-emerald-700"
+                          >
+                            Retorno s/ custo: {formatPercent(item.yieldOnCostPct, 2)}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Type composition pills */}
+                      {typeEntries.length > 0 && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 pl-6">
+                          {typeEntries.map((t) => (
+                            <span
+                              key={t}
+                              className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-600"
+                            >
+                              {t}: <strong className="font-mono-num text-slate-800">{maskCurrency(item.byType[t])}</strong>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between pl-6 sm:block sm:pl-0 sm:text-right">
+                      <div className="font-mono-num text-base font-bold text-emerald-700">
+                        {maskCurrency(item.totalReceived)}
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        Média: <span className="font-mono-num">{maskCurrency(item.avgPaymentValue)}</span>/pgto
+                      </div>
+                    </div>
+                  </button>
+
+                  {/* Expanded per-asset payments drawer */}
+                  {isExpanded && (
+                    <div className="border-t border-slate-100 bg-slate-50/70 px-5 py-3">
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold uppercase tracking-wide text-slate-600">
+                          Pagamentos recebidos de {item.ticker} ({item.payments.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleJumpToLedger(item.assetId)}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-teal-700 hover:bg-teal-50"
+                        >
+                          <Filter className="h-3 w-3" />
+                          Ver na tabela completa
+                        </button>
+                      </div>
+
+                      <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+                        <table className="w-full text-left text-xs tabular-nums">
+                          <thead className="border-b border-slate-200 bg-slate-50 text-[10px] uppercase text-slate-500">
+                            <tr>
+                              <th className="px-3 py-2">Pagamento</th>
+                              <th className="px-3 py-2">Data Com</th>
+                              <th className="px-3 py-2">Tipo</th>
+                              <th className="px-3 py-2">Origem</th>
+                              <th className="px-3 py-2 text-right">Valor/Cota</th>
+                              <th className="px-3 py-2 text-right">Valor Recebido</th>
+                              <th className="px-3 py-2 text-right">Ação</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {item.payments.map((p) => (
+                              <tr key={p.id} className="hover:bg-slate-50">
+                                <td className="px-3 py-2 font-mono-num text-slate-700">{formatDateBR(p.date)}</td>
+                                <td className="px-3 py-2 font-mono-num text-slate-500">
+                                  {p.dataCom ? formatDateBR(p.dataCom) : '—'}
+                                </td>
+                                <td className="px-3 py-2">
+                                  <span className="rounded-full bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-teal-800">
+                                    {p.type}
+                                  </span>
+                                </td>
+                                <td className="px-3 py-2 text-[11px] text-slate-500">
+                                  {SOURCE_LABELS[p.source || 'manual'] || 'Manual'}
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono-num text-slate-500">
+                                  {p.perShare && p.perShare > 0
+                                    ? hideValues
+                                      ? 'R$ •••'
+                                      : `R$ ${p.perShare.toFixed(4).replace('.', ',')}`
+                                    : '—'}
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono-num font-semibold text-emerald-700">
+                                  {maskCurrency(p.value)}
+                                </td>
+                                <td className="px-3 py-2 text-right">
+                                  <button
+                                    type="button"
+                                    onClick={() => deleteDividend(p.id)}
+                                    title="Excluir lançamento"
+                                    className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {/* Add Form */}
       <form
         onSubmit={handleAdd}
@@ -539,109 +992,133 @@ export function DividendsPage() {
       </form>
 
       {/* History & Future Table */}
-      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
-          <div className="text-xs font-bold text-slate-800">Lançamentos de Proventos</div>
-          <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-[11px] font-semibold">
-            <button
-              type="button"
-              onClick={() => setFilterMode('all')}
-              className={`rounded-md px-2.5 py-1 transition ${
-                filterMode === 'all' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
+      <div ref={ledgerRef} className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-200 px-4 py-3">
+          <div>
+            <div className="text-xs font-bold text-slate-800">Lançamentos de Proventos</div>
+            <div className="mt-0.5 text-[11px] text-slate-500">
+              {history.length} lançamento(s) · Subtotal:{' '}
+              <strong className="font-mono-num text-emerald-700">{maskCurrency(historyTotal)}</strong>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={tableAssetFilter}
+              onChange={(e) => setTableAssetFilter(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 focus:border-teal-500 focus:outline-none"
             >
-              Todos ({dividends.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setFilterMode('received')}
-              className={`rounded-md px-2.5 py-1 transition ${
-                filterMode === 'received' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Recebidos ({receivedList.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setFilterMode('future')}
-              className={`rounded-md px-2.5 py-1 transition ${
-                filterMode === 'future' ? 'bg-white text-teal-800 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Futuros ({upcoming.length})
-            </button>
+              <option value="all">Todos os ativos ({assetsWithDividends.length})</option>
+              {assetsWithDividends.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.ticker}
+                </option>
+              ))}
+            </select>
+
+            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-[11px] font-semibold">
+              <button
+                type="button"
+                onClick={() => setFilterMode('all')}
+                className={`rounded-md px-2.5 py-1 transition ${
+                  filterMode === 'all' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Todos ({dividends.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterMode('received')}
+                className={`rounded-md px-2.5 py-1 transition ${
+                  filterMode === 'received' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Recebidos ({receivedList.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterMode('future')}
+                className={`rounded-md px-2.5 py-1 transition ${
+                  filterMode === 'future' ? 'bg-white text-teal-800 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Futuros ({upcoming.length})
+              </button>
+            </div>
           </div>
         </div>
-        <table className="w-full text-left text-xs tabular-nums">
-          <thead className="border-b border-slate-200 bg-slate-50 text-[11px] uppercase text-slate-500">
-            <tr>
-              <th className="px-4 py-3">Pagamento</th>
-              <th className="px-3 py-3">Data Com</th>
-              <th className="px-3 py-3">Ativo</th>
-              <th className="px-3 py-3">Tipo</th>
-              <th className="px-3 py-3">Status</th>
-              <th className="px-3 py-3 text-right">Valor</th>
-              <th className="px-4 py-3 text-right">Ação</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100">
-            {history.length === 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs tabular-nums">
+            <thead className="border-b border-slate-200 bg-slate-50 text-[11px] uppercase text-slate-500">
               <tr>
-                <td colSpan={7} className="px-4 py-8 text-center text-xs text-slate-400">
-                  Nenhum provento nesta visualização.
-                </td>
+                <th className="px-4 py-3">Pagamento</th>
+                <th className="px-3 py-3">Data Com</th>
+                <th className="px-3 py-3">Ativo</th>
+                <th className="px-3 py-3">Tipo</th>
+                <th className="px-3 py-3">Status</th>
+                <th className="px-3 py-3 text-right">Valor</th>
+                <th className="px-4 py-3 text-right">Ação</th>
               </tr>
-            )}
-            {history.map((d) => {
-              const a = assetMap.get(d.asset_id);
-              const isFuture = d.date > today;
-              const dataComPending = Boolean(d.dataCom && d.dataCom > today);
-              return (
-                <tr key={d.id} className={isFuture ? 'bg-teal-50/30 hover:bg-teal-50/60' : 'hover:bg-slate-50'}>
-                  <td className="px-4 py-2.5 font-mono-num text-slate-700">{formatDateBR(d.date)}</td>
-                  <td className="px-3 py-2.5 font-mono-num text-slate-500">
-                    {d.dataCom ? formatDateBR(d.dataCom) : '—'}
-                  </td>
-                  <td className="px-3 py-2.5 font-mono-num font-bold text-slate-900">{a?.ticker || d.asset_id}</td>
-                  <td className="px-3 py-2.5">
-                    <span className="rounded-full bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-teal-800">
-                      {d.type}
-                    </span>
-                  </td>
-                  <td className="px-3 py-2.5">
-                    {isFuture ? (
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                          dataComPending
-                            ? 'bg-amber-100 text-amber-800'
-                            : 'bg-sky-100 text-sky-800'
-                        }`}
-                      >
-                        {dataComPending ? 'Futuro · Data Com aberta' : 'Futuro · Provisionado'}
-                      </span>
-                    ) : (
-                      <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
-                        Recebido
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-3 py-2.5 text-right font-mono-num font-semibold text-emerald-700">
-                    {maskCurrency(d.value)}
-                  </td>
-                  <td className="px-4 py-2.5 text-right">
-                    <button
-                      type="button"
-                      onClick={() => deleteDividend(d.id)}
-                      className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {history.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="px-4 py-8 text-center text-xs text-slate-400">
+                    Nenhum provento nesta visualização.
                   </td>
                 </tr>
-              );
-            })}
-          </tbody>
-        </table>
+              )}
+              {history.map((d) => {
+                const a = assetMap.get(d.asset_id);
+                const isFuture = d.date > today;
+                const dataComPending = Boolean(d.dataCom && d.dataCom > today);
+                return (
+                  <tr key={d.id} className={isFuture ? 'bg-teal-50/30 hover:bg-teal-50/60' : 'hover:bg-slate-50'}>
+                    <td className="px-4 py-2.5 font-mono-num text-slate-700">{formatDateBR(d.date)}</td>
+                    <td className="px-3 py-2.5 font-mono-num text-slate-500">
+                      {d.dataCom ? formatDateBR(d.dataCom) : '—'}
+                    </td>
+                    <td className="px-3 py-2.5 font-mono-num font-bold text-slate-900">{a?.ticker || d.asset_id}</td>
+                    <td className="px-3 py-2.5">
+                      <span className="rounded-full bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-teal-800">
+                        {d.type}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2.5">
+                      {isFuture ? (
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            dataComPending
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-sky-100 text-sky-800'
+                          }`}
+                        >
+                          {dataComPending ? 'Futuro · Data Com aberta' : 'Futuro · Provisionado'}
+                        </span>
+                      ) : (
+                        <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                          Recebido
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-mono-num font-semibold text-emerald-700">
+                      {maskCurrency(d.value)}
+                    </td>
+                    <td className="px-4 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => deleteDividend(d.id)}
+                        className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );
