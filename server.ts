@@ -14,6 +14,7 @@ import {
   searchMarketTickers,
 } from './server/marketService.js';
 import { getBinanceServerStatus, syncBinanceAccount } from './server/binanceService.js';
+import { fetchPluggyInvestmentsPreview, getPluggyServerStatus } from './server/pluggyService.js';
 import {
   exportPortfolioToElderSheet,
   getElderFundamentosData,
@@ -243,6 +244,35 @@ async function startServer() {
       res.json(result);
     } catch (err: any) {
       res.status(500).json({ ok: false, errorCode: 'API_ERROR', error: err?.message || 'Erro ao sincronizar Binance' });
+    }
+  });
+
+  app.get('/api/pluggy/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.json(getPluggyServerStatus());
+  });
+
+  app.post('/api/pluggy/preview', async (req, res) => {
+    try {
+      const extraItems = Array.isArray(req.body?.extraItems)
+        ? req.body.extraItems
+            .filter((i: any) => i && typeof i.itemId === 'string' && i.itemId.trim())
+            .map((i: any) => ({
+              itemId: String(i.itemId).trim(),
+              ...(typeof i.label === 'string' && i.label.trim() ? { label: i.label.trim() } : {}),
+            }))
+        : [];
+      const result = await fetchPluggyInvestmentsPreview(extraItems);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({
+        ok: false,
+        fetchedAt: new Date().toISOString(),
+        items: [],
+        investments: [],
+        warnings: [],
+        error: err?.message || 'Erro ao consultar investimentos no Pluggy',
+      });
     }
   });
 

@@ -30,6 +30,7 @@ export interface Asset {
   institution?: string;
   tesouroTitle?: string;
   manualPriceOverride?: boolean; // Quando true, usa currentPrice manual em vez de Tesouro/BCB automático
+  externalId?: string; // ID externo opcional (ex: pluggy:<investmentId>) para conciliação sem duplicação
   createdAt?: string;
 }
 
@@ -42,7 +43,7 @@ export interface Transaction {
   quantity: number;
   price: number;
   costs: number;
-  externalId?: string; // ID externo opcional (ex: Binance orderId/tradeId) para anti-duplicação
+  externalId?: string; // ID externo opcional (ex: Binance orderId/tradeId ou Pluggy) para anti-duplicação
 }
 
 export interface Broker {
@@ -103,12 +104,39 @@ export interface RebalanceTargets {
   autoMirrorSheets?: boolean;
 }
 
+export type PluggyInvestmentGroup =
+  | 'acoes'
+  | 'fiis'
+  | 'etfs_bdrs'
+  | 'tesouro'
+  | 'renda_fixa'
+  | 'fundos'
+  | 'previdencia'
+  | 'outros';
+
+export interface PluggyExtraItem {
+  itemId: string;
+  label?: string;
+}
+
+export interface PluggyPreferences {
+  enabledGroups: PluggyInvestmentGroup[];
+  excludedInvestmentIds: string[];
+  includedInvestmentIds: string[];
+  emergencyReserveIds: string[];
+  ignoreZeroBalance: boolean;
+  includeDifferences: boolean;
+  extraItems: PluggyExtraItem[];
+  lastSyncedAt?: string;
+}
+
 export interface UserSettings {
   exchangeRate: number;
   autoExchangeRate?: boolean;
   targets: RebalanceTargets;
   lastTransactionsImport?: string;
   lastDividendsImport?: string;
+  pluggyPreferences?: PluggyPreferences;
 }
 
 // Market Quotes & Fixed Income Rates

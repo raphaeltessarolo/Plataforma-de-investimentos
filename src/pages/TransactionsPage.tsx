@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
 import Papa from 'papaparse';
-import { Plus, Trash2, Upload, RotateCcw, Search, Loader2, Coins, Camera, Pencil, X, Check } from 'lucide-react';
+import { Plus, Trash2, Upload, RotateCcw, Search, Loader2, Coins, Camera, Pencil, X, Check, Landmark } from 'lucide-react';
 import { Asset, AssetCategory, Broker, Transaction } from '../types';
 import { usePortfolio } from '../contexts/PortfolioContext';
 import { useQuotes } from '../contexts/QuotesContext';
@@ -10,6 +10,7 @@ import { formatDateBR, formatQuantity, todayISO, uid } from '../utils/formatters
 import { inferAssetSector } from '../utils/sectorCatalog';
 import { isBinanceSpreadsheet, parseBinanceSpreadsheet } from '../utils/binanceImport';
 import { BinanceSyncModal } from '../components/BinanceSyncModal';
+import { PluggySyncModal } from '../components/PluggySyncModal';
 import { TradeScreenshotImportModal } from '../components/TradeScreenshotImportModal';
 import {
   SpreadsheetImportMeta,
@@ -311,6 +312,7 @@ export function TransactionsPage() {
   const [skipFuturesOnImport, setSkipFuturesOnImport] = useState(true);
   const [importing, setImporting] = useState(false);
   const [showBinanceModal, setShowBinanceModal] = useState(false);
+  const [showPluggyModal, setShowPluggyModal] = useState(false);
   const [showScreenshotModal, setShowScreenshotModal] = useState(false);
   const [importPreviewMeta, setImportPreviewMeta] = useState<SpreadsheetImportMeta | null>(null);
   const [stagedImportRows, setStagedImportRows] = useState<StagedImportRow[]>([]);
@@ -979,6 +981,15 @@ export function TransactionsPage() {
 
           <button
             type="button"
+            onClick={() => setShowPluggyModal(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-bold text-white shadow-2xs hover:bg-teal-700"
+          >
+            <Landmark className="h-3.5 w-3.5 text-teal-300" />
+            Pluggy (Open Finance)
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowBinanceModal(true)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-bold text-slate-950 shadow-2xs hover:bg-amber-300"
           >
@@ -1438,6 +1449,7 @@ export function TransactionsPage() {
         </div>
       )}
 
+      <PluggySyncModal open={showPluggyModal} onClose={() => setShowPluggyModal(false)} />
       <BinanceSyncModal open={showBinanceModal} onClose={() => setShowBinanceModal(false)} />
       <TradeScreenshotImportModal open={showScreenshotModal} onClose={() => setShowScreenshotModal(false)} />
       <SpreadsheetImportPreviewModal
