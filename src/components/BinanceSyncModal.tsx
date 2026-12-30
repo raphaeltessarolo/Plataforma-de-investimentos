@@ -55,6 +55,7 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
   const [apiKey, setApiKey] = useState('');
   const [apiSecret, setApiSecret] = useState('');
   const [includeStablecoins, setIncludeStablecoins] = useState(true);
+  const [includeDust, setIncludeDust] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [importing, setImporting] = useState(false);
   const [reconciling, setReconciling] = useState(false);
@@ -134,6 +135,7 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
           ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
           ...(apiSecret.trim() ? { apiSecret: apiSecret.trim() } : {}),
           includeStablecoins,
+          includeDust,
         }),
       });
       const json = await resp.json();
@@ -148,7 +150,7 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
       setWarnings(json.warnings || []);
       setSyncUsdBrl(json.usdBrl || effectiveExchangeRate);
       setPreviewSource('api');
-      setPreviewFormatLabel('API Oficial Binance (Spot + Earn + Convert + Pix)');
+      setPreviewFormatLabel('API Oficial Binance (Spot + Earn + Fundos + Convert + Pix)');
     } catch {
       setErrorCode('API_ERROR');
       setErrorMsg('Erro de rede ao conectar no servidor InvestDash.');
@@ -412,21 +414,40 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
 
         {/* Body */}
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
-          {/* Option toggle */}
-          <label className="flex items-start gap-2 text-xs text-slate-700">
-            <input
-              type="checkbox"
-              checked={includeStablecoins}
-              onChange={(e) => setIncludeStablecoins(e.target.checked)}
-              className="mt-0.5 rounded border-slate-300 text-teal-600"
-            />
-            <span>
-              Incluir stablecoins em dólar (<span className="font-mono-num">USDT, USDC, FDUSD</span>) que ainda possuem saldo em caixa
-              <span className="block text-[11px] text-slate-500">
-                Compras de dólar convertidas em BTC/cripto são filtradas automaticamente para não contar como 2 compras.
+          {/* Option toggles */}
+          <div className="space-y-2">
+            <label className="flex items-start gap-2 text-xs text-slate-700">
+              <input
+                type="checkbox"
+                checked={includeStablecoins}
+                onChange={(e) => setIncludeStablecoins(e.target.checked)}
+                className="mt-0.5 rounded border-slate-300 text-teal-600"
+              />
+              <span>
+                Incluir stablecoins em dólar (<span className="font-mono-num">USDT, USDC, FDUSD</span>) que ainda possuem saldo em caixa
+                <span className="block text-[11px] text-slate-500">
+                  Compras de dólar convertidas em BTC/cripto são filtradas automaticamente para não contar como 2 compras.
+                </span>
               </span>
-            </span>
-          </label>
+            </label>
+
+            {tab === 'api' && (
+              <label className="flex items-start gap-2 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={includeDust}
+                  onChange={(e) => setIncludeDust(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-teal-600"
+                />
+                <span>
+                  Incluir saldos pequenos / resquícios (<span className="font-mono-num">&lt; US$ 0,50</span>, ex.: BNB, USDC, USDT)
+                  <span className="block text-[11px] text-slate-500">
+                    Desmarque se quiser importar apenas moedas com valor relevante na carteira.
+                  </span>
+                </span>
+              </label>
+            )}
+          </div>
 
           {tab === 'api' ? (
             <form onSubmit={handleApiFetch} className="space-y-3.5">

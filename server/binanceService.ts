@@ -454,7 +454,8 @@ export async function syncBinanceAccount(options: {
 
       const priceUSD = getCoinUsdPrice(coin, publicTickers, usdBrl);
       const valueUSD = totalQty * priceUSD;
-      if (!includeDust && priceUSD > 0 && valueUSD < 0.5) continue;
+      const minUsdThreshold = includeDust ? 0.001 : 0.5;
+      if (priceUSD > 0 && valueUSD < minUsdThreshold) continue;
 
       balances.push({
         coin,
@@ -712,15 +713,16 @@ export async function syncBinanceAccount(options: {
     }
 
     const activeBalanceByCoin = new Map(balances.map((b) => [b.coin, b.totalQty]));
+    const minStableQty = includeDust ? 0.0005 : 0.5;
     trades = trades.filter((tr) => {
       if (!STABLECOINS.has(tr.coin)) return true;
       const liveQty = activeBalanceByCoin.get(tr.coin) || 0;
       // If user does not actually hold this stablecoin in Binance anymore, drop bridge trades completely
-      if (!includeStablecoins || liveQty < 0.5) {
+      if (!includeStablecoins || liveQty < minStableQty) {
         filteredBridgeCount += 1;
         return false;
       }
-      if (tr.type === 'buy' && tr.quantity * tr.priceUSD < 0.5) {
+      if (tr.type === 'buy' && tr.quantity * tr.priceUSD < minStableQty) {
         filteredBridgeCount += 1;
         return false;
       }
@@ -734,15 +736,15 @@ export async function syncBinanceAccount(options: {
         .filter((t) => t.coin === bal.coin)
         .reduce((s, t) => s + (t.type === 'buy' ? t.quantity : -t.quantity), 0);
       let excess = net - bal.totalQty;
-      if (excess > 0.5) {
+      if (excess > Math.max(1e-6, minStableQty * 0.1)) {
         for (const tr of trades) {
-          if (excess <= 1e-6) break;
+          if (excess <= 1e-7) break;
           if (tr.coin !== bal.coin || tr.type !== 'buy' || tr.quantity <= 0) continue;
           const trim = Math.min(tr.quantity, excess);
           tr.quantity = Number((tr.quantity - trim).toFixed(8));
           excess -= trim;
         }
-        trades = trades.filter((tr) => !(tr.coin === bal.coin && tr.type === 'buy' && tr.quantity < 0.5));
+        trades = trades.filter((tr) => !(tr.coin === bal.coin && tr.type === 'buy' && tr.quantity < minStableQty));
       }
     }
 
@@ -790,22 +792,31 @@ export async function syncBinanceAccount(options: {
       );
     }
 
-    // 7. Reconcile remaining balance differences not explained by fetched trades
-    //    (e.g. transfers, deposits, Earn rewards, or withdrawals/sells older than the 180-day API window)
+    // 7. Reconcile trade history against exact live Binance balances (Spot + Earn + Fundos)
+    //    so imported quantities ALWAYS match what is shown in the Binance preview & app.
+    trades.sort((a, b) => {
+      const cmp = a.date.localeCompare(b.date);
+      if (cmp !== 0) return cmp;
+      return a.type === b.type ? 0 : a.type === 'buy' ? -1 : 1;
+    });
+
     const today = new Date().toISOString().slice(0, 10);
-    const netByCoin = new Map<string, number>();
-    for (const tr of trades) {
-      netByCoin.set(tr.coin, (netByCoin.get(tr.coin) || 0) + (tr.type === 'buy' ? tr.quantity : -tr.quantity));
-    }
+    const computeNetQty = (coin: string) =>
+      trades
+        .filter((t) => t.coin === coin)
+        .reduce((s, t) => s + (t.type === 'buy' ? t.quantity : -t.quantity), 0);
 
     let snapshotAdjustmentsCount = 0;
+    let trimmedExcessCount = 0;
     const balanceCoinSet = new Set(balances.map((b) => b.coin));
 
     for (const bal of balances) {
-      const covered = netByCoin.get(bal.coin) || 0;
+      const covered = computeNetQty(bal.coin);
       const diffQty = bal.totalQty - covered;
-      const tol = Math.max(1e-7, bal.totalQty * 0.005);
+      const tol = Math.max(1e-8, bal.totalQty * 0.002);
+
       if (diffQty > tol && bal.priceUSD > 0) {
+        // Live balance exceeds fetched trades (e.g. old deposit, transfer in, Earn rewards, dust)
         trades.push({
           externalId: `bn_snap_${bal.coin}_${bal.totalQty.toFixed(6)}`,
           coin: bal.coin,
@@ -818,36 +829,54 @@ export async function syncBinanceAccount(options: {
           isSnapshotFallback: true,
         });
         snapshotAdjustmentsCount += 1;
-      } else if (fundingFetchOk && -diffQty > tol && bal.priceUSD > 0 && -diffQty * bal.priceUSD >= 1) {
-        trades.push({
-          externalId: `bn_adj_out_${bal.coin}_${bal.totalQty.toFixed(6)}`,
-          coin: bal.coin,
-          date: today,
-          type: 'sell',
-          quantity: Number((-diffQty).toFixed(8)),
-          priceUSD: bal.priceUSD,
-          costsUSD: 0,
-          sourceLabel: 'Saldo Inicial',
-          isSnapshotFallback: true,
-        });
-        snapshotAdjustmentsCount += 1;
-      }
-    }
+      } else if (-diffQty > tol && bal.priceUSD > 0) {
+        // Fetched trades exceed live balance (e.g. withdrawal/P2P/old sell outside 180-day window or duplicate order).
+        // Trim excess buy quantities FIFO (oldest first after last sell) so imported qty === bal.totalQty cleanly.
+        let excess = -diffQty;
+        const coinIndices: number[] = [];
+        let lastSellPos = -1;
+        for (let i = 0; i < trades.length; i++) {
+          if (trades[i].coin === bal.coin) {
+            coinIndices.push(i);
+            if (trades[i].type === 'sell') lastSellPos = i;
+          }
+        }
 
-    // If fetched history left a positive net for a coin whose live Binance balance (Spot+Earn+Fundos) is 0,
-    // neutralize it ONLY when Funding Wallet was also fetched cleanly.
-    if (fundingFetchOk) {
-      for (const [coin, netQty] of netByCoin.entries()) {
-        if (balanceCoinSet.has(coin) || netQty <= 1e-7) continue;
-        const unitUsd = getCoinUsdPrice(coin, publicTickers, usdBrl);
-        if (unitUsd > 0 && netQty * unitUsd >= 1) {
+        // 1st pass: trim buys after the last sell (oldest first — FIFO)
+        for (const idx of coinIndices) {
+          if (excess <= 1e-8) break;
+          if (idx <= lastSellPos) continue;
+          const tr = trades[idx];
+          if (tr.type !== 'buy' || tr.quantity <= 0) continue;
+          const trim = Math.min(tr.quantity, excess);
+          const prevQty = tr.quantity;
+          tr.quantity = Number((tr.quantity - trim).toFixed(8));
+          if (prevQty > 0 && tr.costsUSD > 0) {
+            tr.costsUSD = Number((tr.costsUSD * (tr.quantity / prevQty)).toFixed(4));
+          }
+          excess -= trim;
+          trimmedExcessCount += 1;
+        }
+
+        // 2nd pass: if excess still remains (buys happened before sells), emit a cost-neutral sell at weighted avg buy price
+        if (excess > tol) {
+          let totalBuyQty = 0;
+          let totalBuyCost = 0;
+          for (const idx of coinIndices) {
+            const tr = trades[idx];
+            if (tr.type === 'buy' && tr.quantity > 0) {
+              totalBuyQty += tr.quantity;
+              totalBuyCost += tr.quantity * tr.priceUSD;
+            }
+          }
+          const avgBuyUsd = totalBuyQty > 0 ? totalBuyCost / totalBuyQty : bal.priceUSD;
           trades.push({
-            externalId: `bn_adj_out_${coin}_0.000000`,
-            coin,
+            externalId: `bn_adj_out_${bal.coin}_${bal.totalQty.toFixed(6)}`,
+            coin: bal.coin,
             date: today,
             type: 'sell',
-            quantity: Number(netQty.toFixed(8)),
-            priceUSD: unitUsd,
+            quantity: Number(excess.toFixed(8)),
+            priceUSD: Number(avgBuyUsd.toFixed(avgBuyUsd < 1 ? 6 : 4)),
             costsUSD: 0,
             sourceLabel: 'Saldo Inicial',
             isSnapshotFallback: true,
@@ -855,6 +884,32 @@ export async function syncBinanceAccount(options: {
           snapshotAdjustmentsCount += 1;
         }
       }
+    }
+
+    // Remove zeroed-out buys from FIFO trimming
+    trades = trades.filter((tr) => tr.quantity > 1e-9);
+
+    // For coins NOT present in live balances (balance === 0), neutralize any leftover positive net
+    // from partial 180-day Convert/Fiat history so zero-balance coins don't appear as phantom positions.
+    const seenNonBalanceCoins = new Set(trades.map((t) => t.coin).filter((c) => !balanceCoinSet.has(c)));
+    for (const coin of seenNonBalanceCoins) {
+      const netQty = computeNetQty(coin);
+      if (netQty <= 1e-8) continue;
+      let rem = netQty;
+      for (const tr of trades) {
+        if (rem <= 1e-8) break;
+        if (tr.coin !== coin || tr.type !== 'buy' || tr.quantity <= 0) continue;
+        const trim = Math.min(tr.quantity, rem);
+        tr.quantity = Number((tr.quantity - trim).toFixed(8));
+        rem -= trim;
+      }
+    }
+    trades = trades.filter((tr) => tr.quantity > 1e-9);
+
+    if (trimmedExcessCount > 0) {
+      warnings.push(
+        `Histórico reconciliado com o saldo real atual da Binance (ajustadas ${trimmedExcessCount} compra(s) excedente(s) de operações/saques antigos para bater exatamente com sua custódia).`
+      );
     }
 
     // Sort chronologically (oldest first, buys before sells on same day)
