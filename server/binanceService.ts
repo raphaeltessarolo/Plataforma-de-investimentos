@@ -793,25 +793,57 @@ export async function syncBinanceAccount(options: {
     }
 
     // 7. Reconcile trade history against exact live Binance balances (Spot + Earn + Fundos)
+    //    using the EXACT same chronological clamped replay as InvestDash's computeConsolidatedPositions
     //    so imported quantities ALWAYS match what is shown in the Binance preview & app.
-    trades.sort((a, b) => {
+    const sortChrono = (a: BinanceSyncTrade, b: BinanceSyncTrade) => {
       const cmp = a.date.localeCompare(b.date);
       if (cmp !== 0) return cmp;
       return a.type === b.type ? 0 : a.type === 'buy' ? -1 : 1;
-    });
+    };
+    trades.sort(sortChrono);
+
+    // 7a. Sanitize orphan sells (sells whose underlying buy happened >180d ago / outside API window).
+    // Without this, an early sell with runningQty=0 caused algebraic net to go negative, prompting Step 7
+    // to append a "Saldo Inicial" BUY dated TODAY (after the sell), which computeConsolidatedPositions
+    // then double-counted because the early sell clamped at 0!
+    const runningByCoin = new Map<string, number>();
+    let droppedOrphanSells = 0;
+    for (const tr of trades) {
+      const cur = runningByCoin.get(tr.coin) || 0;
+      if (tr.type === 'buy') {
+        runningByCoin.set(tr.coin, cur + tr.quantity);
+      } else {
+        const matched = Math.min(cur, tr.quantity);
+        if (matched < tr.quantity - 1e-9) {
+          const prevQty = tr.quantity;
+          tr.quantity = Number(matched.toFixed(8));
+          if (prevQty > 0 && tr.costsUSD > 0) {
+            tr.costsUSD = Number((tr.costsUSD * (tr.quantity / prevQty)).toFixed(4));
+          }
+          droppedOrphanSells += 1;
+        }
+        runningByCoin.set(tr.coin, Math.max(0, cur - matched));
+      }
+    }
+    trades = trades.filter((tr) => tr.quantity > 1e-9);
 
     const today = new Date().toISOString().slice(0, 10);
-    const computeNetQty = (coin: string) =>
-      trades
-        .filter((t) => t.coin === coin)
-        .reduce((s, t) => s + (t.type === 'buy' ? t.quantity : -t.quantity), 0);
+    const computeClampedQty = (coin: string) => {
+      const coinTxs = trades.filter((t) => t.coin === coin).sort(sortChrono);
+      let q = 0;
+      for (const t of coinTxs) {
+        if (t.type === 'buy') q += t.quantity;
+        else q = Math.max(0, q - t.quantity);
+      }
+      return q;
+    };
 
     let snapshotAdjustmentsCount = 0;
     let trimmedExcessCount = 0;
     const balanceCoinSet = new Set(balances.map((b) => b.coin));
 
     for (const bal of balances) {
-      const covered = computeNetQty(bal.coin);
+      const covered = computeClampedQty(bal.coin);
       const diffQty = bal.totalQty - covered;
       const tol = Math.max(1e-8, bal.totalQty * 0.002);
 
@@ -859,7 +891,8 @@ export async function syncBinanceAccount(options: {
         }
 
         // 2nd pass: if excess still remains (buys happened before sells), emit a cost-neutral sell at weighted avg buy price
-        if (excess > tol) {
+        const remainingExcess = computeClampedQty(bal.coin) - bal.totalQty;
+        if (remainingExcess > tol) {
           let totalBuyQty = 0;
           let totalBuyCost = 0;
           for (const idx of coinIndices) {
@@ -875,7 +908,7 @@ export async function syncBinanceAccount(options: {
             coin: bal.coin,
             date: today,
             type: 'sell',
-            quantity: Number(excess.toFixed(8)),
+            quantity: Number(remainingExcess.toFixed(8)),
             priceUSD: Number(avgBuyUsd.toFixed(avgBuyUsd < 1 ? 6 : 4)),
             costsUSD: 0,
             sourceLabel: 'Saldo Inicial',
@@ -889,15 +922,16 @@ export async function syncBinanceAccount(options: {
     // Remove zeroed-out buys from FIFO trimming
     trades = trades.filter((tr) => tr.quantity > 1e-9);
 
-    // For coins NOT present in live balances (balance === 0), neutralize any leftover positive net
+    // For coins NOT present in live balances (balance === 0), remove leftover buys/sells
     // from partial 180-day Convert/Fiat history so zero-balance coins don't appear as phantom positions.
     const seenNonBalanceCoins = new Set(trades.map((t) => t.coin).filter((c) => !balanceCoinSet.has(c)));
     for (const coin of seenNonBalanceCoins) {
-      const netQty = computeNetQty(coin);
-      if (netQty <= 1e-8) continue;
-      let rem = netQty;
-      for (const tr of trades) {
+      const clampedQty = computeClampedQty(coin);
+      if (clampedQty <= 1e-8) continue;
+      let rem = clampedQty;
+      for (let i = trades.length - 1; i >= 0; i--) {
         if (rem <= 1e-8) break;
+        const tr = trades[i];
         if (tr.coin !== coin || tr.type !== 'buy' || tr.quantity <= 0) continue;
         const trim = Math.min(tr.quantity, rem);
         tr.quantity = Number((tr.quantity - trim).toFixed(8));
@@ -906,18 +940,18 @@ export async function syncBinanceAccount(options: {
     }
     trades = trades.filter((tr) => tr.quantity > 1e-9);
 
-    if (trimmedExcessCount > 0) {
+    if (droppedOrphanSells > 0 || trimmedExcessCount > 0) {
       warnings.push(
-        `Histórico reconciliado com o saldo real atual da Binance (ajustadas ${trimmedExcessCount} compra(s) excedente(s) de operações/saques antigos para bater exatamente com sua custódia).`
+        `Histórico reconciliado cronologicamente com o saldo real da Binance (${
+          droppedOrphanSells > 0 ? `${droppedOrphanSells} venda(s) antiga(s) sem compra na janela de 180d ignorada(s)` : ''
+        }${droppedOrphanSells > 0 && trimmedExcessCount > 0 ? ' · ' : ''}${
+          trimmedExcessCount > 0 ? `${trimmedExcessCount} compra(s) excedente(s) ajustada(s)` : ''
+        }).`
       );
     }
 
     // Sort chronologically (oldest first, buys before sells on same day)
-    trades.sort((a, b) => {
-      const cmp = a.date.localeCompare(b.date);
-      if (cmp !== 0) return cmp;
-      return a.type === b.type ? 0 : a.type === 'buy' ? -1 : 1;
-    });
+    trades.sort(sortChrono);
 
     const totalValueUSD = Number(balances.reduce((s, b) => s + b.valueUSD, 0).toFixed(2));
     return {

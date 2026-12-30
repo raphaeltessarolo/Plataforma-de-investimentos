@@ -64,6 +64,29 @@ export function isBinanceManagedTransaction(tx: Transaction, binanceBrokerIds: S
 }
 
 /**
+ * Simulates the EXACT same chronological clamped quantity replay as computeConsolidatedPositions:
+ * sorts by date ascending (buy before sell on same day) and clamps qty at >= 0 on sells.
+ */
+export function simulateClampedQty(
+  txs: Array<{ date: string; type: 'buy' | 'sell'; quantity: number }>
+): number {
+  if (txs.length === 0) return 0;
+  const sorted = txs.slice().sort((a, b) => {
+    const cmp = a.date.localeCompare(b.date);
+    if (cmp !== 0) return cmp;
+    if (a.type === b.type) return 0;
+    return a.type === 'buy' ? -1 : 1;
+  });
+  let qty = 0;
+  for (const t of sorted) {
+    const q = Number(t.quantity) || 0;
+    if (t.type === 'buy') qty += q;
+    else qty = Math.max(0, qty - q);
+  }
+  return qty;
+}
+
+/**
  * Deduplicates incoming Binance trades against existing portfolio transactions,
  * and prevents "Saldo Inicial" (bn_snap_*) snapshots from double-counting holdings
  * already covered by the user's current InvestDash Binance balance + fresh real trades.
@@ -88,15 +111,16 @@ export function dedupeBinanceTrades(params: {
     existingFps.set(fp, (existingFps.get(fp) || 0) + 1);
   }
 
-  // Compute current Binance-managed net quantity per coin in InvestDash
+  // Group existing Binance-managed transactions per coin so chronological clamped simulation matches Meus Ativos
   const binanceBrokerIds = getBinanceBrokerIds(brokers);
-  const existingBinanceQtyByCoin = new Map<string, number>();
+  const binanceTxsByCoin = new Map<string, Array<{ date: string; type: 'buy' | 'sell'; quantity: number }>>();
   for (const t of transactions) {
     if (!isBinanceManagedTransaction(t, binanceBrokerIds)) continue;
     const tk = tickerByAssetId.get(t.asset_id);
     if (!tk) continue;
-    const signed = t.type === 'buy' ? Number(t.quantity) || 0 : -(Number(t.quantity) || 0);
-    existingBinanceQtyByCoin.set(tk, (existingBinanceQtyByCoin.get(tk) || 0) + signed);
+    const arr = binanceTxsByCoin.get(tk) || [];
+    arr.push({ date: t.date, type: t.type, quantity: Number(t.quantity) || 0 });
+    binanceTxsByCoin.set(tk, arr);
   }
 
   const balByCoin = new Map(previewBalances.map((b) => [b.coin.toUpperCase(), b]));
@@ -112,7 +136,6 @@ export function dedupeBinanceTrades(params: {
   }
 
   const fresh: ParsedBinanceTrade[] = [];
-  const freshRealNetByCoin = new Map<string, number>();
   let duplicates = 0;
   let skippedSnapshots = 0;
 
@@ -134,12 +157,13 @@ export function dedupeBinanceTrades(params: {
       }
     }
     fresh.push(tr);
-    const signed = tr.type === 'buy' ? tr.quantity : -tr.quantity;
-    freshRealNetByCoin.set(coin, (freshRealNetByCoin.get(coin) || 0) + signed);
+    const arr = binanceTxsByCoin.get(coin) || [];
+    arr.push({ date: tr.date, type: tr.type, quantity: tr.quantity });
+    binanceTxsByCoin.set(coin, arr);
   }
 
   // 2. Deduplicate & cap snapshot fallback trades against live Binance balance
-  //    so re-syncing after small Earn yield or new buys never double-counts Saldo Inicial!
+  //    using chronological clamped simulation so re-syncing or early sells NEVER double-count!
   for (const tr of snapshotTrades) {
     if (tr.externalId && existingExtIds.has(tr.externalId)) {
       duplicates += 1;
@@ -149,10 +173,9 @@ export function dedupeBinanceTrades(params: {
 
     const coin = tr.coin.toUpperCase();
     if (previewSource === 'api') {
-      const existingQty = Math.max(0, existingBinanceQtyByCoin.get(coin) || 0);
       const liveQty = balByCoin.get(coin)?.totalQty ?? 0;
-      const projectedQty = existingQty + (freshRealNetByCoin.get(coin) || 0);
-      const tol = Math.max(1e-7, Math.max(liveQty, projectedQty) * 0.005);
+      const projectedQty = simulateClampedQty(binanceTxsByCoin.get(coin) || []);
+      const tol = Math.max(1e-8, Math.max(liveQty, projectedQty) * 0.002);
 
       if (tr.type === 'buy') {
         const uncovered = liveQty - projectedQty;
@@ -166,7 +189,9 @@ export function dedupeBinanceTrades(params: {
           ...tr,
           quantity: adjustedQty,
         });
-        freshRealNetByCoin.set(coin, (freshRealNetByCoin.get(coin) || 0) + adjustedQty);
+        const arr = binanceTxsByCoin.get(coin) || [];
+        arr.push({ date: tr.date, type: 'buy', quantity: adjustedQty });
+        binanceTxsByCoin.set(coin, arr);
         continue;
       }
 
@@ -182,7 +207,9 @@ export function dedupeBinanceTrades(params: {
           ...tr,
           quantity: adjustedQty,
         });
-        freshRealNetByCoin.set(coin, (freshRealNetByCoin.get(coin) || 0) - adjustedQty);
+        const arr = binanceTxsByCoin.get(coin) || [];
+        arr.push({ date: tr.date, type: 'sell', quantity: adjustedQty });
+        binanceTxsByCoin.set(coin, arr);
         continue;
       }
     }
@@ -195,9 +222,8 @@ export function dedupeBinanceTrades(params: {
 
 /**
  * Compares the user's current Binance-managed holdings in InvestDash against
- * live Spot + Earn balances returned by the Binance API, detecting phantom/excess
- * balances (e.g. old bridge USDT buys or duplicate Saldo Inicial rows) and
- * reporting non-Binance crypto holdings separately for transparency.
+ * live Spot + Earn + Fundos balances returned by the Binance API, using the exact
+ * same chronological clamped replay as Meus Ativos & Dashboard.
  */
 export function detectBinanceDiscrepancies(params: {
   previewBalances: BinanceApiBalance[];
@@ -216,25 +242,44 @@ export function detectBinanceDiscrepancies(params: {
   const balByCoin = new Map(previewBalances.map((b) => [b.coin.toUpperCase(), b]));
 
   const binanceTxIdsToReplace: string[] = [];
-  const appBinanceQtyByCoin = new Map<string, number>();
-  const otherBrokerQtyByKey = new Map<string, { coin: string; brokerLabel: string; qty: number }>();
+  const appBinanceTxsByCoin = new Map<string, Array<{ date: string; type: 'buy' | 'sell'; quantity: number }>>();
+  const otherBrokerTxsByKey = new Map<
+    string,
+    { coin: string; brokerLabel: string; txs: Array<{ date: string; type: 'buy' | 'sell'; quantity: number }> }
+  >();
 
   for (const tx of transactions) {
     const asset = assetById.get(tx.asset_id);
     if (!asset) continue;
     const coin = asset.ticker.toUpperCase();
-    const signed = tx.type === 'buy' ? Number(tx.quantity) || 0 : -(Number(tx.quantity) || 0);
+    const item = { date: tx.date, type: tx.type, quantity: Number(tx.quantity) || 0 };
 
     if (isBinanceManagedTransaction(tx, binanceBrokerIds)) {
       binanceTxIdsToReplace.push(tx.id);
-      appBinanceQtyByCoin.set(coin, (appBinanceQtyByCoin.get(coin) || 0) + signed);
+      const arr = appBinanceTxsByCoin.get(coin) || [];
+      arr.push(item);
+      appBinanceTxsByCoin.set(coin, arr);
     } else if (asset.category === 'Cripto') {
       const brokerLabel = tx.broker_id ? brokerNameById.get(tx.broker_id) || 'Outra corretora' : 'Sem corretora';
       const key = `${coin}::${brokerLabel}`;
-      const cur = otherBrokerQtyByKey.get(key) || { coin, brokerLabel, qty: 0 };
-      cur.qty += signed;
-      otherBrokerQtyByKey.set(key, cur);
+      const cur = otherBrokerTxsByKey.get(key) || { coin, brokerLabel, txs: [] };
+      cur.txs.push(item);
+      otherBrokerTxsByKey.set(key, cur);
     }
+  }
+
+  const appBinanceQtyByCoin = new Map<string, number>();
+  for (const [coin, txs] of appBinanceTxsByCoin.entries()) {
+    appBinanceQtyByCoin.set(coin, simulateClampedQty(txs));
+  }
+
+  const otherBrokerQtyByKey = new Map<string, { coin: string; brokerLabel: string; qty: number }>();
+  for (const [key, entry] of otherBrokerTxsByKey.entries()) {
+    otherBrokerQtyByKey.set(key, {
+      coin: entry.coin,
+      brokerLabel: entry.brokerLabel,
+      qty: simulateClampedQty(entry.txs),
+    });
   }
 
   const allCoins = new Set<string>();
