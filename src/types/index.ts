@@ -323,6 +323,9 @@ export interface ConsolidatedPosition {
   currentPriceOriginal: number;
   currentValueOriginal: number;
   currentValueBRL: number;
+  previousCloseValueBRL: number;
+  dailyChangeBRL: number;
+  dailyChangePercent: number;
   unrealizedPnlBRL: number;
   unrealizedPnlPercent: number;
   realizedPnlBRL: number;

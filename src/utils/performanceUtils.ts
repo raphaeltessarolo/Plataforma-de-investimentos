@@ -72,6 +72,10 @@ export interface PortfolioSummaryMetrics {
   totalReturnPercent: number;
   totalReturnWithoutDividendsBRL: number;
   totalReturnWithoutDividendsPercent: number;
+  totalPreviousCloseValueBRL: number;
+  totalDailyChangeBRL: number;
+  totalDailyChangePercent: number;
+  dailyTrackedAssetsCount: number;
   totalBRLAssetsValue: number;
   totalUSDAssetsValueUSD: number;
   totalUSDAssetsValueBRL: number;
@@ -271,6 +275,78 @@ export function computeConsolidatedPositions(params: {
     const baseCapital = totalCostBRL > 0 ? totalCostBRL : Math.max(1, currentValueBRL);
     const totalReturnPercent = totalCostBRL > 0 ? (totalReturnBRL / baseCapital) * 100 : 0;
 
+    // Daily variation (today vs previous close)
+    let previousCloseValueBRL = currentValueBRL;
+    let dailyChangeBRL = 0;
+    let dailyChangePercent = 0;
+    let hasLiveDailyMove = false;
+
+    if (qty > 0.000001) {
+      if (pricingSource === 'live-quote' && quote && quote.price > 0) {
+        let prevPriceOriginal = currentPriceOriginal;
+        if (quote.previousClose && quote.previousClose > 0) {
+          prevPriceOriginal = quote.previousClose;
+        } else if (Number.isFinite(quote.changePercent) && quote.changePercent > -99 && quote.changePercent !== 0) {
+          prevPriceOriginal = quote.price / (1 + quote.changePercent / 100);
+        }
+
+        let prevFx = fx;
+        if (asset.currency === 'USD') {
+          const usdQuote = quotes['USDBRL=X'];
+          if (
+            usdQuote?.previousClose &&
+            usdQuote.previousClose > 0 &&
+            Math.abs(usdQuote.previousClose - fx) / Math.max(0.01, fx) < 0.15
+          ) {
+            prevFx = usdQuote.previousClose;
+          }
+        }
+
+        previousCloseValueBRL = qty * prevPriceOriginal * prevFx;
+        dailyChangeBRL = currentValueBRL - previousCloseValueBRL;
+        dailyChangePercent =
+          prevPriceOriginal > 0
+            ? ((currentPriceOriginal - prevPriceOriginal) / prevPriceOriginal) * 100
+            : Number.isFinite(quote.changePercent)
+            ? quote.changePercent
+            : 0;
+        hasLiveDailyMove = true;
+      } else if (pricingSource === 'cdb-bcb-auto' && fixedIncomeNetBRL !== undefined) {
+        // 1-day accrual on automatic CDI/Selic/IPCA fixed income
+        const yDate = new Date(today + 'T12:00:00Z');
+        yDate.setUTCDate(yDate.getUTCDate() - 1);
+        const yesterday = yDate.toISOString().slice(0, 10);
+
+        let yNetBRL = 0;
+        if (fifoLots.length > 0) {
+          for (const lot of fifoLots) {
+            const lotInvestedBRL = lot.qty * lot.unitCost * fx;
+            if (lot.date >= today) {
+              yNetBRL += lotInvestedBRL;
+            } else {
+              const yVal = calculateFixedIncomeValuation(asset, lotInvestedBRL, fixedIncomeRates, lot.date, yesterday);
+              yNetBRL += yVal.netValue;
+            }
+          }
+        } else {
+          const startDt = firstBuyDate || asset.issueDate || today;
+          if (startDt >= today) {
+            yNetBRL = totalCost * fx;
+          } else {
+            const yVal = calculateFixedIncomeValuation(asset, totalCost * fx, fixedIncomeRates, startDt, yesterday);
+            yNetBRL = yVal.netValue;
+          }
+        }
+
+        if (yNetBRL > 0 && fixedIncomeNetBRL >= yNetBRL) {
+          previousCloseValueBRL = yNetBRL;
+          dailyChangeBRL = fixedIncomeNetBRL - yNetBRL;
+          dailyChangePercent = (dailyChangeBRL / yNetBRL) * 100;
+          hasLiveDailyMove = true;
+        }
+      }
+    }
+
     const ceilingPrice = ceilingPrices[asset.id] ?? asset.ceilingPrice;
     const belowCeiling =
       ceilingPrice && ceilingPrice > 0 ? currentPriceOriginal <= ceilingPrice : undefined;
@@ -284,6 +360,9 @@ export function computeConsolidatedPositions(params: {
       currentPriceOriginal,
       currentValueOriginal,
       currentValueBRL,
+      previousCloseValueBRL,
+      dailyChangeBRL,
+      dailyChangePercent,
       unrealizedPnlBRL,
       unrealizedPnlPercent,
       realizedPnlBRL,
@@ -301,6 +380,10 @@ export function computeConsolidatedPositions(params: {
       ceilingPrice,
       belowCeiling,
     });
+
+    if (hasLiveDailyMove) {
+      // counted below via dailyTrackedAssetsCount
+    }
   }
 
   // Compute summary totals
@@ -309,6 +392,9 @@ export function computeConsolidatedPositions(params: {
   let totalUnrealizedPnlBRL = 0;
   let totalRealizedPnlBRL = 0;
   let totalDividendsBRL = 0;
+  let totalPreviousCloseValueBRL = 0;
+  let totalDailyChangeBRL = 0;
+  let dailyTrackedAssetsCount = 0;
   let totalBRLAssetsValue = 0;
   let totalUSDAssetsValueUSD = 0;
   let totalUSDAssetsValueBRL = 0;
@@ -322,6 +408,14 @@ export function computeConsolidatedPositions(params: {
     totalUnrealizedPnlBRL += pos.unrealizedPnlBRL;
     totalRealizedPnlBRL += pos.realizedPnlBRL;
     totalDividendsBRL += pos.dividendsReceivedBRL;
+    totalPreviousCloseValueBRL += pos.previousCloseValueBRL;
+    totalDailyChangeBRL += pos.dailyChangeBRL;
+    if (
+      pos.quantity > 0.000001 &&
+      (pos.pricingSource === 'live-quote' || pos.pricingSource === 'cdb-bcb-auto')
+    ) {
+      dailyTrackedAssetsCount += 1;
+    }
 
     if (pos.asset.currency === 'USD') {
       totalUSDAssetsValueUSD += pos.currentValueOriginal;
@@ -359,6 +453,8 @@ export function computeConsolidatedPositions(params: {
   const totalReturnPercent = totalInvestedBRL > 0 ? (totalReturnBRL / totalInvestedBRL) * 100 : 0;
   const totalReturnWithoutDividendsPercent =
     totalInvestedBRL > 0 ? (totalReturnWithoutDividendsBRL / totalInvestedBRL) * 100 : 0;
+  const totalDailyChangePercent =
+    totalPreviousCloseValueBRL > 0 ? (totalDailyChangeBRL / totalPreviousCloseValueBRL) * 100 : 0;
 
   return {
     positions: positions.sort((a, b) => b.currentValueBRL - a.currentValueBRL),
@@ -372,6 +468,10 @@ export function computeConsolidatedPositions(params: {
       totalReturnPercent,
       totalReturnWithoutDividendsBRL,
       totalReturnWithoutDividendsPercent,
+      totalPreviousCloseValueBRL,
+      totalDailyChangeBRL,
+      totalDailyChangePercent,
+      dailyTrackedAssetsCount,
       totalBRLAssetsValue,
       totalUSDAssetsValueUSD,
       totalUSDAssetsValueBRL,
@@ -384,90 +484,194 @@ export function computeConsolidatedPositions(params: {
 
 /**
  * Constrói a curva histórica mensal de evolução patrimonial + TWR para o Dashboard.
+ * Usa rastreamento de custo por ativo (evitando distorções por vendas sem compra prévia ou ativos removidos)
+ * e alinha o retorno do período ao retorno real consolidado quando toda a carteira está contida na janela.
  */
 export function buildWealthEvolutionSeries(params: {
   assets: Asset[];
   transactions: Transaction[];
   dividends: Dividend[];
   currentTotalValueBRL: number;
+  totalInvestedBRL?: number;
+  totalReturnBRL?: number;
+  totalReturnWithoutDividendsBRL?: number;
+  totalReturnPercent?: number;
+  totalReturnWithoutDividendsPercent?: number;
   exchangeRate: number;
   period: PerformancePeriod;
 }): {
   series: TWRDataPoint[];
   periodReturnWithDiv: number;
   periodReturnNoDiv: number;
+  periodReturnBRLWithDiv: number;
+  periodReturnBRLNoDiv: number;
+  isFullHistoryPeriod: boolean;
 } {
-  const { assets, transactions, dividends, currentTotalValueBRL, exchangeRate, period } = params;
+  const {
+    assets,
+    transactions,
+    dividends,
+    currentTotalValueBRL,
+    exchangeRate,
+    period,
+  } = params;
   const assetMap = new Map(assets.map((a) => [a.id, a]));
   const now = new Date();
-  const startDate = getPeriodStartDate(period, now);
+  const todayStr = now.toISOString().slice(0, 10);
+  const periodStart = getPeriodStartDate(period, now);
 
-  // Determine earliest transaction date
-  const sortedTxs = transactions.slice().sort((a, b) => a.date.localeCompare(b.date));
-  const firstTxDate = sortedTxs.length > 0 ? new Date(sortedTxs[0].date + 'T00:00:00') : new Date(now.getFullYear(), now.getMonth() - 11, 1);
+  // Only consider transactions belonging to existing assets, sorted identically to computeConsolidatedPositions
+  const sortedTxs = transactions
+    .filter((tx) => assetMap.has(tx.asset_id) && Boolean(tx.date))
+    .slice()
+    .sort((a, b) => {
+      const cmp = a.date.localeCompare(b.date);
+      if (cmp !== 0) return cmp;
+      if (a.type === b.type) return 0;
+      return a.type === 'buy' ? -1 : 1;
+    });
 
-  const effectiveStart = period === 'global' ? firstTxDate : startDate;
-  const months: Date[] = [];
-
-  if (period === '30d' || period === 'mes') {
-    // Build ~10 points across the short window
-    const diffDays = Math.max(7, Math.round((now.getTime() - effectiveStart.getTime()) / 86_400_000));
-    const step = Math.max(1, Math.floor(diffDays / 9));
-    for (let d = new Date(effectiveStart); d <= now; d.setDate(d.getDate() + step)) {
-      months.push(new Date(d));
-    }
-    if (months.length === 0 || months[months.length - 1].toDateString() !== now.toDateString()) {
-      months.push(new Date(now));
-    }
-  } else {
-    const cursor = new Date(effectiveStart.getFullYear(), effectiveStart.getMonth(), 1);
-    while (cursor <= now) {
-      months.push(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0));
-      cursor.setMonth(cursor.getMonth() + 1);
-    }
-    if (months.length === 0) months.push(new Date(now));
+  if (sortedTxs.length === 0) {
+    return {
+      series: [],
+      periodReturnWithDiv: params.totalReturnPercent ?? 0,
+      periodReturnNoDiv: params.totalReturnWithoutDividendsPercent ?? 0,
+      periodReturnBRLWithDiv: params.totalReturnBRL ?? 0,
+      periodReturnBRLNoDiv: params.totalReturnWithoutDividendsBRL ?? 0,
+      isFullHistoryPeriod: true,
+    };
   }
 
-  // Compute cumulative invested capital and smooth market mark-to-market trajectory converging to real currentTotalValueBRL
-  const totalCapitalEnd = sortedTxs.reduce((acc, tx) => {
-    const a = assetMap.get(tx.asset_id);
-    const fx = a?.currency === 'USD' ? exchangeRate : 1;
-    const amt = (tx.quantity * tx.price + (tx.type === 'buy' ? tx.costs : -tx.costs)) * fx;
-    return acc + (tx.type === 'buy' ? amt : -amt);
-  }, 0);
+  const firstTxDate = new Date(sortedTxs[0].date.slice(0, 10) + 'T00:00:00');
+  const isFullHistoryPeriod = period === 'global' || firstTxDate.getTime() >= periodStart.getTime();
+  const chartStart = firstTxDate.getTime() > periodStart.getTime() ? firstTxDate : periodStart;
 
-  const endMultiplier = totalCapitalEnd > 0 ? currentTotalValueBRL / totalCapitalEnd : 1;
+  // Build timeline points from chartStart up to today (clamped <= now)
+  const points: Date[] = [];
+  if (period === '30d' || period === 'mes') {
+    const diffDays = Math.max(2, Math.round((now.getTime() - chartStart.getTime()) / 86_400_000));
+    const step = Math.max(1, Math.floor(diffDays / 9));
+    for (let d = new Date(chartStart); d <= now; d.setDate(d.getDate() + step)) {
+      points.push(new Date(d));
+    }
+    if (points.length === 0 || points[points.length - 1].toISOString().slice(0, 10) !== todayStr) {
+      points.push(new Date(now));
+    }
+  } else {
+    const cursor = new Date(chartStart.getFullYear(), chartStart.getMonth(), 1);
+    while (cursor <= now) {
+      const monthEnd = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0);
+      points.push(monthEnd > now ? new Date(now) : monthEnd);
+      cursor.setMonth(cursor.getMonth() + 1);
+    }
+    if (points.length === 0) {
+      points.push(new Date(now));
+    } else if (points[points.length - 1].toISOString().slice(0, 10) !== todayStr) {
+      points.push(new Date(now));
+    }
+  }
 
-  const rawSnapshots = months.map((dt, idx) => {
-    const iso = dt.toISOString().slice(0, 10);
-    const prevIso = idx > 0 ? months[idx - 1].toISOString().slice(0, 10) : '1900-01-01';
+  // Ensure at least 2 points for a readable chart when all activity is within the current month
+  if (points.length === 1) {
+    const startPt = new Date(chartStart);
+    if (startPt.toISOString().slice(0, 10) === todayStr) {
+      startPt.setDate(startPt.getDate() - 1);
+    }
+    points.unshift(startPt);
+  }
 
-    let invested = 0;
-    let netCashFlow = 0;
+  // Compute exact final invested capital per-asset (matches computeConsolidatedPositions.totalInvestedBRL)
+  const computeFinalInvestedBRL = () => {
+    if (params.totalInvestedBRL !== undefined) return params.totalInvestedBRL;
+    const perAsset = new Map<string, { qty: number; costBRL: number }>();
     for (const tx of sortedTxs) {
-      if (tx.date <= iso) {
-        const a = assetMap.get(tx.asset_id);
-        const fx = a?.currency === 'USD' ? exchangeRate : 1;
-        const val = (tx.quantity * tx.price + (tx.type === 'buy' ? tx.costs : -tx.costs)) * fx;
-        invested += tx.type === 'buy' ? val : -val;
-        if (tx.date > prevIso) {
-          netCashFlow += tx.type === 'buy' ? val : -val;
-        }
+      const a = assetMap.get(tx.asset_id)!;
+      const fx = a.currency === 'USD' ? exchangeRate : 1;
+      const state = perAsset.get(tx.asset_id) || { qty: 0, costBRL: 0 };
+      const q = Number(tx.quantity) || 0;
+      const p = Number(tx.price) || 0;
+      const c = Number(tx.costs) || 0;
+      if (tx.type === 'buy') {
+        state.qty += q;
+        state.costBRL += (q * p + c) * fx;
+      } else if (tx.type === 'sell') {
+        const avgBefore = state.qty > 0 ? state.costBRL / state.qty : 0;
+        const sellQty = Math.min(q, state.qty);
+        state.costBRL = Math.max(0, state.costBRL - avgBefore * sellQty);
+        state.qty = Math.max(0, state.qty - q);
       }
+      perAsset.set(tx.asset_id, state);
+    }
+    let sum = 0;
+    for (const s of perAsset.values()) sum += s.costBRL;
+    return sum;
+  };
+
+  const finalInvestedBRL = computeFinalInvestedBRL();
+  const endMultiplier = finalInvestedBRL > 0 ? currentTotalValueBRL / finalInvestedBRL : 1;
+  const totalSpanMs = Math.max(86_400_000, now.getTime() - firstTxDate.getTime());
+
+  // Advance per-asset holdings monotonically across timeline points
+  const stateByAsset = new Map<string, { qty: number; costBRL: number }>();
+  let txCursor = 0;
+  let totalIntervalCashFlow = 0;
+  let totalIntervalDividends = 0;
+
+  const rawSnapshots = points.map((dt, idx) => {
+    const iso = dt.toISOString().slice(0, 10);
+    const prevIso = idx > 0 ? points[idx - 1].toISOString().slice(0, 10) : '1900-01-01';
+    const isLast = idx === points.length - 1;
+
+    let netCashFlow = 0;
+    while (txCursor < sortedTxs.length && (isLast || sortedTxs[txCursor].date <= iso)) {
+      const tx = sortedTxs[txCursor++];
+      const a = assetMap.get(tx.asset_id)!;
+      const fx = a.currency === 'USD' ? exchangeRate : 1;
+      const state = stateByAsset.get(tx.asset_id) || { qty: 0, costBRL: 0 };
+      const q = Number(tx.quantity) || 0;
+      const p = Number(tx.price) || 0;
+      const c = Number(tx.costs) || 0;
+
+      if (tx.type === 'buy') {
+        const buyCostBRL = (q * p + c) * fx;
+        state.qty += q;
+        state.costBRL += buyCostBRL;
+        if (idx > 0 && tx.date > prevIso) {
+          netCashFlow += buyCostBRL;
+        }
+      } else if (tx.type === 'sell') {
+        const avgBefore = state.qty > 0 ? state.costBRL / state.qty : 0;
+        const sellQty = Math.min(q, state.qty);
+        if (sellQty > 0) {
+          const matchedProceedsBRL = (sellQty * p - (q > 0 ? c * (sellQty / q) : 0)) * fx;
+          state.costBRL = Math.max(0, state.costBRL - avgBefore * sellQty);
+          if (idx > 0 && tx.date > prevIso) {
+            netCashFlow -= matchedProceedsBRL;
+          }
+        }
+        state.qty = Math.max(0, state.qty - q);
+      }
+      stateByAsset.set(tx.asset_id, state);
     }
 
-    const dividendsFlow = dividends
-      .filter((d) => d.date > prevIso && d.date <= iso)
-      .reduce((acc, d) => acc + (Number(d.value) || 0), 0);
+    let invested = 0;
+    for (const s of stateByAsset.values()) invested += s.costBRL;
 
-    const progress = months.length > 1 ? idx / (months.length - 1) : 1;
-    // Realistic progressive compounding + gentle deterministic oscillation converging to actual current value
-    const wave = idx === months.length - 1 ? 0 : Math.sin(idx * 1.15) * 0.012;
-    const interpolatedMult = 1 + (endMultiplier - 1) * Math.pow(progress, 0.85) + wave;
-    const portfolioValue =
-      idx === months.length - 1
-        ? currentTotalValueBRL
-        : Math.max(0, invested * interpolatedMult);
+    const dividendsFlow =
+      idx === 0
+        ? 0
+        : dividends
+            .filter((d) => d.date > prevIso && d.date <= iso && d.date <= todayStr)
+            .reduce((acc, d) => acc + (Number(d.value) || 0), 0);
+
+    if (idx > 0) {
+      totalIntervalCashFlow += netCashFlow;
+      totalIntervalDividends += dividendsFlow;
+    }
+
+    const globalProgress = Math.max(0, Math.min(1, (dt.getTime() - firstTxDate.getTime()) / totalSpanMs));
+    const interpolatedMult = 1 + (endMultiplier - 1) * globalProgress;
+    const portfolioValue = isLast ? currentTotalValueBRL : Math.max(0, invested * interpolatedMult);
 
     const label =
       period === '30d' || period === 'mes'
@@ -485,11 +689,43 @@ export function buildWealthEvolutionSeries(params: {
   });
 
   const series = computeTWRSeries(rawSnapshots);
+  const first = series[0];
   const last = series[series.length - 1];
+
+  const fallbackGlobalNoDivBRL = currentTotalValueBRL - finalInvestedBRL;
+  const fallbackGlobalDivs = dividends
+    .filter((d) => d.date <= todayStr)
+    .reduce((acc, d) => acc + (Number(d.value) || 0), 0);
+  const fallbackGlobalWithDivBRL = fallbackGlobalNoDivBRL + fallbackGlobalDivs;
+
+  const globalRetBRLWithDiv = params.totalReturnBRL ?? fallbackGlobalWithDivBRL;
+  const globalRetBRLNoDiv = params.totalReturnWithoutDividendsBRL ?? fallbackGlobalNoDivBRL;
+  const globalRetPctWithDiv =
+    params.totalReturnPercent ?? (finalInvestedBRL > 0 ? (globalRetBRLWithDiv / finalInvestedBRL) * 100 : 0);
+  const globalRetPctNoDiv =
+    params.totalReturnWithoutDividendsPercent ??
+    (finalInvestedBRL > 0 ? (globalRetBRLNoDiv / finalInvestedBRL) * 100 : 0);
+
+  if (isFullHistoryPeriod) {
+    return {
+      series,
+      periodReturnWithDiv: globalRetPctWithDiv,
+      periodReturnNoDiv: globalRetPctNoDiv,
+      periodReturnBRLWithDiv: globalRetBRLWithDiv,
+      periodReturnBRLNoDiv: globalRetBRLNoDiv,
+      isFullHistoryPeriod: true,
+    };
+  }
+
+  const periodGainNoDivBRL = (last?.portfolioValue ?? 0) - (first?.portfolioValue ?? 0) - totalIntervalCashFlow;
+  const periodGainWithDivBRL = periodGainNoDivBRL + totalIntervalDividends;
 
   return {
     series,
     periodReturnWithDiv: last?.twrPercent ?? 0,
     periodReturnNoDiv: last?.twrWithoutDividendsPercent ?? 0,
+    periodReturnBRLWithDiv: Number(periodGainWithDivBRL.toFixed(2)),
+    periodReturnBRLNoDiv: Number(periodGainNoDivBRL.toFixed(2)),
+    isFullHistoryPeriod: false,
   };
 }

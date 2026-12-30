@@ -30,16 +30,21 @@ export function WatchlistPage() {
     let activeCount = 0;
     let totalInvestedBRL = 0;
     let totalCurrentBRL = 0;
+    let totalDailyBRL = 0;
+    let totalPrevCloseBRL = 0;
     for (const p of filtered) {
       if (p.quantity > 0.000001) {
         activeCount += 1;
         totalInvestedBRL += p.totalCostBRL;
         totalCurrentBRL += p.currentValueBRL;
+        totalDailyBRL += p.dailyChangeBRL;
+        totalPrevCloseBRL += p.previousCloseValueBRL;
       }
     }
     const pnlBRL = totalCurrentBRL - totalInvestedBRL;
     const pnlPct = totalInvestedBRL > 0 ? (pnlBRL / totalInvestedBRL) * 100 : 0;
-    return { activeCount, totalInvestedBRL, totalCurrentBRL, pnlBRL, pnlPct };
+    const dailyPct = totalPrevCloseBRL > 0 ? (totalDailyBRL / totalPrevCloseBRL) * 100 : 0;
+    return { activeCount, totalInvestedBRL, totalCurrentBRL, pnlBRL, pnlPct, totalDailyBRL, dailyPct };
   }, [filtered]);
 
   const radarOnlyTickers = useMemo(() => {
@@ -118,10 +123,22 @@ export function WatchlistPage() {
             </span>
             <span
               className={`font-semibold ${
+                filteredTotals.totalDailyBRL > 0.005
+                  ? 'text-emerald-700'
+                  : filteredTotals.totalDailyBRL < -0.005
+                  ? 'text-red-600'
+                  : 'text-slate-500'
+              }`}
+            >
+              Dia: {filteredTotals.totalDailyBRL > 0 ? '+' : ''}
+              {maskCurrency(filteredTotals.totalDailyBRL)} ({formatPercent(filteredTotals.dailyPct, 2, true)})
+            </span>
+            <span
+              className={`font-semibold ${
                 filteredTotals.pnlBRL >= 0 ? 'text-emerald-700' : 'text-red-600'
               }`}
             >
-              {filteredTotals.pnlBRL >= 0 ? '+' : ''}
+              Total: {filteredTotals.pnlBRL >= 0 ? '+' : ''}
               {maskCurrency(filteredTotals.pnlBRL)} ({formatPercent(filteredTotals.pnlPct, 2, true)})
             </span>
           </div>
@@ -141,6 +158,7 @@ export function WatchlistPage() {
                 <th className="px-3 py-3 text-right">Cotação Atual</th>
                 <th className="px-3 py-3 text-right">Preço Teto</th>
                 <th className="px-3 py-3 text-right">Saldo (BRL)</th>
+                <th className="px-3 py-3 text-right">Dia</th>
                 <th className="px-4 py-3 text-right">Rentabilidade</th>
               </tr>
             </thead>
@@ -214,6 +232,23 @@ export function WatchlistPage() {
                   </td>
                   <td className="px-3 py-3 text-right font-mono-num font-bold text-slate-900">
                     {maskCurrency(pos.currentValueBRL)}
+                  </td>
+                  <td
+                    className={`px-3 py-3 text-right font-mono-num font-medium ${
+                      pos.dailyChangePercent > 0.0005
+                        ? 'text-emerald-600'
+                        : pos.dailyChangePercent < -0.0005
+                        ? 'text-red-600'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    <div>{formatPercent(pos.dailyChangePercent, 2, true)}</div>
+                    {Math.abs(pos.dailyChangeBRL) >= 0.01 && (
+                      <div className="text-[10px] opacity-80">
+                        {pos.dailyChangeBRL > 0 ? '+' : ''}
+                        {maskCurrency(pos.dailyChangeBRL)}
+                      </div>
+                    )}
                   </td>
                   <td
                     className={`px-4 py-3 text-right font-mono-num font-semibold ${

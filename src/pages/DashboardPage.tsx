@@ -23,6 +23,7 @@ import {
   Building2,
   Loader2,
   RefreshCw,
+  Activity,
 } from 'lucide-react';
 import { PerformancePeriod } from '../types';
 import { usePortfolio } from '../contexts/PortfolioContext';
@@ -66,24 +67,36 @@ export function DashboardPage() {
         transactions,
         dividends,
         currentTotalValueBRL: summary.totalNetWorthBRL,
+        totalInvestedBRL: summary.totalInvestedBRL,
+        totalReturnBRL: summary.totalReturnBRL,
+        totalReturnWithoutDividendsBRL: summary.totalReturnWithoutDividendsBRL,
+        totalReturnPercent: summary.totalReturnPercent,
+        totalReturnWithoutDividendsPercent: summary.totalReturnWithoutDividendsPercent,
         exchangeRate: effectiveExchangeRate,
         period,
       }),
-    [assets, transactions, dividends, summary.totalNetWorthBRL, effectiveExchangeRate, period]
+    [
+      assets,
+      transactions,
+      dividends,
+      summary.totalNetWorthBRL,
+      summary.totalInvestedBRL,
+      summary.totalReturnBRL,
+      summary.totalReturnWithoutDividendsBRL,
+      summary.totalReturnPercent,
+      summary.totalReturnWithoutDividendsPercent,
+      effectiveExchangeRate,
+      period,
+    ]
   );
 
-  const displayReturnPct =
-    period === 'global'
-      ? includeDividends
-        ? summary.totalReturnPercent
-        : summary.totalReturnWithoutDividendsPercent
-      : includeDividends
-      ? evolution.periodReturnWithDiv
-      : evolution.periodReturnNoDiv;
+  const displayReturnPct = includeDividends
+    ? evolution.periodReturnWithDiv
+    : evolution.periodReturnNoDiv;
 
   const displayReturnBRL = includeDividends
-    ? summary.totalReturnBRL
-    : summary.totalReturnWithoutDividendsBRL;
+    ? evolution.periodReturnBRLWithDiv
+    : evolution.periodReturnBRLNoDiv;
 
   const categoryData = useMemo(() => {
     return Object.entries(summary.categoryTotals)
@@ -111,15 +124,26 @@ export function DashboardPage() {
 
   useEffect(() => {
     registerScreenContext({
-      summary: `Dashboard (${getPeriodLabel(period)}): Patrimônio ${maskCurrency(summary.totalNetWorthBRL)}, retorno ${formatPercent(displayReturnPct, 2, true)} (${includeDividends ? 'com proventos' : 'sem proventos'}).`,
+      summary: `Dashboard (${getPeriodLabel(period)}): Patrimônio ${maskCurrency(summary.totalNetWorthBRL)}, variação do dia ${formatPercent(summary.totalDailyChangePercent, 2, true)} (${maskCurrency(summary.totalDailyChangeBRL)}), retorno ${formatPercent(displayReturnPct, 2, true)} (${includeDividends ? 'com proventos' : 'sem proventos'}).`,
       data: {
         period,
         includeDividends,
         totalNetWorthBRL: summary.totalNetWorthBRL,
+        dailyChangePercent: summary.totalDailyChangePercent,
+        dailyChangeBRL: summary.totalDailyChangeBRL,
         displayReturnPct,
       },
     });
-  }, [period, includeDividends, summary.totalNetWorthBRL, displayReturnPct, maskCurrency, registerScreenContext]);
+  }, [
+    period,
+    includeDividends,
+    summary.totalNetWorthBRL,
+    summary.totalDailyChangePercent,
+    summary.totalDailyChangeBRL,
+    displayReturnPct,
+    maskCurrency,
+    registerScreenContext,
+  ]);
 
   const periods: Array<{ id: PerformancePeriod; label: string }> = [
     { id: '30d', label: '30D' },
@@ -188,7 +212,7 @@ export function DashboardPage() {
       </div>
 
       {/* Top KPI Cards */}
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
             <span>Patrimônio Total Consolidado</span>
@@ -200,6 +224,47 @@ export function DashboardPage() {
           <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-500">
             <span>Investido: {maskCurrency(summary.totalInvestedBRL)}</span>
             <span className="font-mono-num">{activePositions.length} posições</span>
+          </div>
+        </div>
+
+        {/* Separate Daily Return Card */}
+        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
+          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+            <span>Rentabilidade do Dia</span>
+            <Activity
+              className={`h-4 w-4 ${
+                summary.totalDailyChangeBRL > 0.005
+                  ? 'text-emerald-600'
+                  : summary.totalDailyChangeBRL < -0.005
+                  ? 'text-red-600'
+                  : 'text-slate-400'
+              }`}
+            />
+          </div>
+          <div
+            className={`mt-2 font-mono-num text-2xl font-bold tracking-tight ${
+              summary.totalDailyChangePercent > 0.0005
+                ? 'text-emerald-600'
+                : summary.totalDailyChangePercent < -0.0005
+                ? 'text-red-600'
+                : 'text-slate-700'
+            }`}
+          >
+            {formatPercent(summary.totalDailyChangePercent, 2, true)}
+          </div>
+          <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-500">
+            <span>
+              Hoje:{' '}
+              <span
+                className={`font-mono-num font-semibold ${
+                  summary.totalDailyChangeBRL >= 0 ? 'text-emerald-700' : 'text-red-600'
+                }`}
+              >
+                {summary.totalDailyChangeBRL > 0 ? '+' : ''}
+                {maskCurrency(summary.totalDailyChangeBRL)}
+              </span>
+            </span>
+            <span className="text-[10px] text-slate-400">vs. fechamento</span>
           </div>
         </div>
 
@@ -220,7 +285,8 @@ export function DashboardPage() {
             {formatPercent(displayReturnPct, 2, true)}
           </div>
           <div className="mt-1.5 text-[11px] text-slate-500">
-            Resultado global: <span className="font-mono-num font-semibold text-slate-700">{maskCurrency(displayReturnBRL)}</span>
+            {evolution.isFullHistoryPeriod ? 'Resultado global:' : 'Resultado no período:'}{' '}
+            <span className="font-mono-num font-semibold text-slate-700">{maskCurrency(displayReturnBRL)}</span>
           </div>
         </div>
 
@@ -420,6 +486,7 @@ export function DashboardPage() {
                   <th className="py-2 px-3 text-right">Preço Atual</th>
                   <th className="py-2 px-3 text-right">Saldo (BRL)</th>
                   <th className="py-2 px-3 text-right">Peso</th>
+                  <th className="py-2 px-3 text-right">Dia</th>
                   <th className="py-2 pl-3 text-right">Rentab.</th>
                 </tr>
               </thead>
@@ -443,6 +510,23 @@ export function DashboardPage() {
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono-num text-slate-600">
                       {formatPercent(pos.weightPercent, 1)}
+                    </td>
+                    <td
+                      className={`py-2.5 px-3 text-right font-mono-num font-medium ${
+                        pos.dailyChangePercent > 0.0005
+                          ? 'text-emerald-600'
+                          : pos.dailyChangePercent < -0.0005
+                          ? 'text-red-600'
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      <div>{formatPercent(pos.dailyChangePercent, 2, true)}</div>
+                      {Math.abs(pos.dailyChangeBRL) >= 0.01 && (
+                        <div className="text-[10px] opacity-80">
+                          {pos.dailyChangeBRL > 0 ? '+' : ''}
+                          {maskCurrency(pos.dailyChangeBRL)}
+                        </div>
+                      )}
                     </td>
                     <td
                       className={`py-2.5 pl-3 text-right font-mono-num font-semibold ${
