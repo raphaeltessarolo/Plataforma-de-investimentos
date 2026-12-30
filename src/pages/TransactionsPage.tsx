@@ -330,6 +330,8 @@ export function TransactionsPage() {
 
   const [filterSearch, setFilterSearch] = useState('');
   const [filterType, setFilterType] = useState<'all' | 'buy' | 'sell'>('all');
+  const [filterAssetId, setFilterAssetId] = useState<string>('all');
+  const [filterBrokerId, setFilterBrokerId] = useState<string>('all');
   const [confirmReset, setConfirmReset] = useState(false);
 
   const assetMap = useMemo(() => new Map(assets.map((a) => [a.id, a])), [assets]);
@@ -934,17 +936,75 @@ export function TransactionsPage() {
     }
   };
 
+  const assetsInTransactions = useMemo(() => {
+    const ids = new Set(transactions.map((t) => t.asset_id));
+    return Array.from(ids)
+      .map((id) => {
+        const a = assetMap.get(id);
+        return { id, ticker: a?.ticker || id, name: a?.name || '' };
+      })
+      .sort((a, b) => a.ticker.localeCompare(b.ticker));
+  }, [transactions, assetMap]);
+
+  const brokersInTransactions = useMemo(() => {
+    const ids = new Set(transactions.map((t) => t.broker_id).filter(Boolean));
+    return Array.from(ids)
+      .map((id) => ({ id, name: brokerMap.get(id)?.name || id }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [transactions, brokerMap]);
+
+  const hasUnassignedBroker = useMemo(
+    () => transactions.some((t) => !t.broker_id || !brokerMap.has(t.broker_id)),
+    [transactions, brokerMap]
+  );
+
   const filteredTxs = useMemo(() => {
-    const q = filterSearch.trim().toUpperCase();
+    const norm = (s: string) =>
+      s
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase();
+    const q = norm(filterSearch.trim());
     return transactions
       .filter((tx) => {
         if (filterType !== 'all' && tx.type !== filterType) return false;
-        const a = assetMap.get(tx.asset_id);
-        if (q && !(a?.ticker.includes(q) || a?.name.toUpperCase().includes(q))) return false;
+        if (filterAssetId !== 'all' && tx.asset_id !== filterAssetId) return false;
+        if (filterBrokerId === '__none__') {
+          if (tx.broker_id && brokerMap.has(tx.broker_id)) return false;
+        } else if (filterBrokerId !== 'all' && tx.broker_id !== filterBrokerId) {
+          return false;
+        }
+        if (q) {
+          const a = assetMap.get(tx.asset_id);
+          const b = brokerMap.get(tx.broker_id);
+          const haystack = norm(
+            `${a?.ticker || tx.asset_id} ${a?.name || ''} ${a?.category || ''} ${b?.name || ''}`
+          );
+          if (!haystack.includes(q)) return false;
+        }
         return true;
       })
       .sort((a, b) => b.date.localeCompare(a.date));
-  }, [transactions, filterSearch, filterType, assetMap]);
+  }, [transactions, filterSearch, filterType, filterAssetId, filterBrokerId, assetMap, brokerMap]);
+
+  const hasActiveFilters =
+    filterType !== 'all' ||
+    filterAssetId !== 'all' ||
+    filterBrokerId !== 'all' ||
+    filterSearch.trim().length > 0;
+
+  const filteredSummary = useMemo(() => {
+    let buyTotal = 0;
+    let sellTotal = 0;
+    for (const tx of filteredTxs) {
+      const a = assetMap.get(tx.asset_id);
+      const fx = a?.currency === 'USD' ? effectiveExchangeRate : 1;
+      const total = (tx.quantity * tx.price + (tx.type === 'buy' ? tx.costs : -tx.costs)) * fx;
+      if (tx.type === 'buy') buyTotal += total;
+      else sellTotal += total;
+    }
+    return { buyTotal, sellTotal };
+  }, [filteredTxs, assetMap, effectiveExchangeRate]);
 
   return (
     <div className="space-y-6">
@@ -1157,30 +1217,120 @@ export function TransactionsPage() {
       </form>
 
       {/* Filter Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5">
-          {(['all', 'buy', 'sell'] as const).map((t) => (
-            <button
-              key={t}
-              type="button"
-              onClick={() => setFilterType(t)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
-                filterType === t ? 'bg-slate-900 text-white' : 'bg-white text-slate-600 ring-1 ring-slate-200'
-              }`}
+      <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(['all', 'buy', 'sell'] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setFilterType(t)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  filterType === t
+                    ? 'bg-slate-900 text-white'
+                    : 'bg-slate-50 text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                {t === 'all' ? `Todas (${transactions.length})` : t === 'buy' ? 'Compras' : 'Vendas'}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
+            {/* Filtro por Ativo */}
+            <select
+              value={filterAssetId}
+              onChange={(e) => setFilterAssetId(e.target.value)}
+              aria-label="Filtrar por ativo"
+              className="max-w-[200px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 focus:border-teal-500 focus:outline-none"
             >
-              {t === 'all' ? `Todas (${transactions.length})` : t === 'buy' ? 'Compras' : 'Vendas'}
-            </button>
-          ))}
+              <option value="all">Todos os ativos ({assetsInTransactions.length})</option>
+              {assetsInTransactions.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.ticker}
+                  {a.name && a.name.toUpperCase() !== a.ticker.toUpperCase() ? ` — ${a.name.slice(0, 22)}` : ''}
+                </option>
+              ))}
+            </select>
+
+            {/* Filtro por Corretora */}
+            <select
+              value={filterBrokerId}
+              onChange={(e) => setFilterBrokerId(e.target.value)}
+              aria-label="Filtrar por corretora"
+              className="max-w-[200px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 focus:border-teal-500 focus:outline-none"
+            >
+              <option value="all">Todas as corretoras ({brokersInTransactions.length})</option>
+              {brokersInTransactions.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                </option>
+              ))}
+              {hasUnassignedBroker && <option value="__none__">Sem corretora</option>}
+            </select>
+
+            {/* Busca livre por ativo, nome ou corretora */}
+            <div className="relative w-full sm:w-64">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                value={filterSearch}
+                onChange={(e) => setFilterSearch(e.target.value)}
+                placeholder="Buscar ativo, nome ou corretora..."
+                className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-7 text-xs focus:border-teal-500 focus:outline-none"
+              />
+              {filterSearch && (
+                <button
+                  type="button"
+                  onClick={() => setFilterSearch('')}
+                  aria-label="Limpar busca"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFilterType('all');
+                  setFilterAssetId('all');
+                  setFilterBrokerId('all');
+                  setFilterSearch('');
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+              >
+                <X className="h-3.5 w-3.5" />
+                Limpar filtros
+              </button>
+            )}
+          </div>
         </div>
-        <div className="relative w-64">
-          <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" />
-          <input
-            value={filterSearch}
-            onChange={(e) => setFilterSearch(e.target.value)}
-            placeholder="Buscar ticker..."
-            className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-8 pr-3 text-xs"
-          />
-        </div>
+
+        {/* Summary strip when filters are active */}
+        {hasActiveFilters && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-[11px] text-slate-500">
+            <span>
+              Exibindo <strong className="text-slate-800">{filteredTxs.length}</strong> de{' '}
+              <strong className="text-slate-800">{transactions.length}</strong> transação(ões)
+            </span>
+            <div className="flex flex-wrap items-center gap-3 font-mono-num">
+              {filteredSummary.buyTotal > 0 && (
+                <span>
+                  Compras:{' '}
+                  <strong className="text-emerald-700">{maskCurrency(filteredSummary.buyTotal)}</strong>
+                </span>
+              )}
+              {filteredSummary.sellTotal > 0 && (
+                <span>
+                  Vendas:{' '}
+                  <strong className="text-rose-700">{maskCurrency(filteredSummary.sellTotal)}</strong>
+                </span>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Transactions Table */}
@@ -1201,6 +1351,13 @@ export function TransactionsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
+              {filteredTxs.length === 0 && (
+                <tr>
+                  <td colSpan={9} className="px-4 py-10 text-center text-xs text-slate-400">
+                    Nenhuma transação encontrada para os filtros selecionados.
+                  </td>
+                </tr>
+              )}
               {filteredTxs.map((tx) => {
                 const a = assetMap.get(tx.asset_id);
                 const b = brokerMap.get(tx.broker_id);
