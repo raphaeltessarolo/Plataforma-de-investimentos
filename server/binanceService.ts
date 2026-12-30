@@ -431,8 +431,9 @@ export async function syncBinanceAccount(options: {
     balances.sort((a, b) => b.valueUSD - a.valueUSD);
 
     // 4. Fetch real Spot trade history for active non-stablecoin assets (top 20 by value to stay fast)
-    const trades: BinanceSyncTrade[] = [];
+    let trades: BinanceSyncTrade[] = [];
     const seenExtIds = new Set<string>();
+    const stablecoinSpends: Array<{ coin: string; date: string; amount: number }> = [];
     const nonStableCoins = balances.filter((b) => !b.isStablecoin).slice(0, 20);
     const quoteCandidates = ['USDT', 'BRL', 'USDC', 'FDUSD', 'BTC'];
 
@@ -459,11 +460,19 @@ export async function syncBinanceAccount(options: {
             const commAsset = String(t.commissionAsset || quote).toUpperCase();
             const commPriceUsd = getCoinUsdPrice(commAsset, publicTickers, usdBrl);
             const costsUSD = Number((commQty * commPriceUsd).toFixed(4));
+            const dt = new Date(Number(t.time) || Date.now()).toISOString().slice(0, 10);
+
+            if (t.isBuyer && STABLECOINS.has(quote) && !STABLECOINS.has(coin)) {
+              const spentQuote = parseFloat(t.quoteQty) || qty * rawPrice;
+              if (spentQuote > 0) {
+                stablecoinSpends.push({ coin: quote, date: dt, amount: spentQuote });
+              }
+            }
 
             out.push({
               externalId: `bn_spot_${pair}_${t.id}`,
               coin,
-              date: new Date(Number(t.time) || Date.now()).toISOString().slice(0, 10),
+              date: dt,
               type: t.isBuyer ? 'buy' : 'sell',
               quantity: Number(qty.toFixed(8)),
               priceUSD: Number(priceUSD.toFixed(priceUSD < 1 ? 6 : 4)),
@@ -555,8 +564,10 @@ export async function syncBinanceAccount(options: {
           }
         }
 
-        // Sell leg (fromAsset) if crypto (non-fiat and non-stablecoin, or stablecoin if included)
-        if (!FIAT_CURRENCIES.has(fromAsset) && (includeStablecoins || !STABLECOINS.has(fromAsset))) {
+        // If converting stablecoin -> crypto (e.g. USDT -> BTC), record spend to neutralize bridge stablecoin buy
+        if (STABLECOINS.has(fromAsset) && !FIAT_CURRENCIES.has(toAsset)) {
+          stablecoinSpends.push({ coin: fromAsset, date: dt, amount: fromAmt });
+        } else if (!FIAT_CURRENCIES.has(fromAsset) && (includeStablecoins || !STABLECOINS.has(fromAsset))) {
           const toUsd = toAmt * getCoinUsdPrice(toAsset, publicTickers, usdBrl);
           const unitUsd = toUsd > 0 ? toUsd / fromAmt : getCoinUsdPrice(fromAsset, publicTickers, usdBrl);
           const extId = `bn_conv_sell_${orderId}`;
@@ -622,6 +633,70 @@ export async function syncBinanceAccount(options: {
           fiatTradesCount += 1;
         }
       }
+    }
+
+    // 6b. Neutralize bridge stablecoin purchases (e.g. Pix -> USDT -> BTC) and reconcile against live balances
+    // so intermediate stablecoins converted into crypto never count as a 2nd purchase.
+    trades.sort((a, b) => a.date.localeCompare(b.date) || (a.type === b.type ? 0 : a.type === 'buy' ? -1 : 1));
+    let filteredBridgeCount = 0;
+
+    if (stablecoinSpends.length > 0) {
+      const sortedSpends = stablecoinSpends.slice().sort((a, b) => a.date.localeCompare(b.date));
+      for (const spend of sortedSpends) {
+        let remaining = spend.amount;
+        for (const tr of trades) {
+          if (remaining <= 1e-6) break;
+          if (tr.type !== 'buy' || tr.coin !== spend.coin || tr.quantity <= 0) continue;
+          const used = Math.min(tr.quantity, remaining);
+          const prevQty = tr.quantity;
+          tr.quantity = Number((tr.quantity - used).toFixed(8));
+          if (prevQty > 0 && tr.costsUSD > 0) {
+            tr.costsUSD = Number((tr.costsUSD * (tr.quantity / prevQty)).toFixed(4));
+          }
+          remaining -= used;
+        }
+      }
+    }
+
+    const activeBalanceByCoin = new Map(balances.map((b) => [b.coin, b.totalQty]));
+    trades = trades.filter((tr) => {
+      if (!STABLECOINS.has(tr.coin)) return true;
+      const liveQty = activeBalanceByCoin.get(tr.coin) || 0;
+      // If user does not actually hold this stablecoin in Binance anymore, drop bridge trades completely
+      if (!includeStablecoins || liveQty < 0.5) {
+        filteredBridgeCount += 1;
+        return false;
+      }
+      if (tr.type === 'buy' && tr.quantity * tr.priceUSD < 0.5) {
+        filteredBridgeCount += 1;
+        return false;
+      }
+      return true;
+    });
+
+    // For stablecoins that ARE still held, ensure net buys don't exceed actual live balance
+    for (const bal of balances) {
+      if (!bal.isStablecoin) continue;
+      const net = trades
+        .filter((t) => t.coin === bal.coin)
+        .reduce((s, t) => s + (t.type === 'buy' ? t.quantity : -t.quantity), 0);
+      let excess = net - bal.totalQty;
+      if (excess > 0.5) {
+        for (const tr of trades) {
+          if (excess <= 1e-6) break;
+          if (tr.coin !== bal.coin || tr.type !== 'buy' || tr.quantity <= 0) continue;
+          const trim = Math.min(tr.quantity, excess);
+          tr.quantity = Number((tr.quantity - trim).toFixed(8));
+          excess -= trim;
+        }
+        trades = trades.filter((tr) => !(tr.coin === bal.coin && tr.type === 'buy' && tr.quantity < 0.5));
+      }
+    }
+
+    if (filteredBridgeCount > 0) {
+      warnings.push(
+        `${filteredBridgeCount} operação(ões) intermediária(s) de dólar/stablecoin convertida(s) em cripto foi(ram) filtrada(s) automaticamente para evitar compra duplicada.`
+      );
     }
 
     // 7. Reconcile remaining balance not explained by fetched trades (e.g. transfers/old deposits/Earn rewards)

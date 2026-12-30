@@ -196,6 +196,11 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
         setPreviewSource('csv');
         setPreviewFormatLabel(labelMap[res.format] || 'Planilha Binance');
         setSyncUsdBrl(effectiveExchangeRate);
+        if (res.filteredBridgeCount && res.filteredBridgeCount > 0) {
+          setWarnings([
+            `${res.filteredBridgeCount} compra(s) intermediária(s) de dólar/stablecoin convertida(s) em cripto foi(ram) filtrada(s) automaticamente para evitar duplicidade.`,
+          ]);
+        }
       } finally {
         setSyncing(false);
       }
@@ -361,14 +366,19 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
         {/* Body */}
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
           {/* Option toggle */}
-          <label className="flex items-center gap-2 text-xs text-slate-700">
+          <label className="flex items-start gap-2 text-xs text-slate-700">
             <input
               type="checkbox"
               checked={includeStablecoins}
               onChange={(e) => setIncludeStablecoins(e.target.checked)}
-              className="rounded border-slate-300 text-teal-600"
+              className="mt-0.5 rounded border-slate-300 text-teal-600"
             />
-            Incluir stablecoins em dólar (<span className="font-mono-num">USDT, USDC, FDUSD</span>) na carteira
+            <span>
+              Incluir stablecoins em dólar (<span className="font-mono-num">USDT, USDC, FDUSD</span>) que ainda possuem saldo em caixa
+              <span className="block text-[11px] text-slate-500">
+                Compras de dólar convertidas em BTC/cripto são filtradas automaticamente para não contar como 2 compras.
+              </span>
+            </span>
           </label>
 
           {tab === 'api' ? (

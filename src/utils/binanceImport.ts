@@ -15,11 +15,91 @@ export interface BinanceParseSummary {
   format: 'spot-trades' | 'all-statements' | 'convert' | 'fiat-orders' | 'unknown';
   trades: ParsedBinanceTrade[];
   skippedRows: number;
+  filteredBridgeCount?: number;
 }
 
 const KNOWN_QUOTES = ['FDUSD', 'USDT', 'USDC', 'BUSD', 'TUSD', 'USDP', 'USDE', 'BRL', 'EUR', 'USD', 'BTC', 'ETH', 'BNB'];
 const STABLECOINS = new Set(['USDT', 'USDC', 'FDUSD', 'BUSD', 'TUSD', 'DAI', 'USDP', 'USDE', 'RLUSD', 'PYUSD']);
 const FIAT_COINS = new Set(['BRL', 'USD', 'EUR', 'GBP', 'AUD', 'TRY', 'ARS', 'MXN']);
+
+interface StablecoinSpend {
+  coin: string;
+  date: string;
+  amount: number;
+}
+
+function addOneDayISO(iso: string): string {
+  const dt = new Date(iso.slice(0, 10) + 'T00:00:00Z');
+  if (Number.isNaN(dt.getTime())) return iso;
+  dt.setUTCDate(dt.getUTCDate() + 1);
+  return dt.toISOString().slice(0, 10);
+}
+
+/**
+ * Cancels or trims intermediate stablecoin BUY trades (e.g. BRL -> USDT)
+ * that were subsequently spent to buy/convert into another crypto (e.g. USDT -> BTC),
+ * so the user doesn't end up with 2 purchases when they only kept the final crypto.
+ */
+function neutralizeBridgeStablecoins(
+  trades: ParsedBinanceTrade[],
+  spends: StablecoinSpend[]
+): { trades: ParsedBinanceTrade[]; filteredBridgeCount: number } {
+  if (spends.length === 0) return { trades, filteredBridgeCount: 0 };
+
+  const working = trades.map((t) => ({ ...t }));
+  const sortedSpends = spends
+    .filter((s) => STABLECOINS.has(s.coin) && s.amount > 0)
+    .slice()
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  let filteredBridgeCount = 0;
+
+  for (const spend of sortedSpends) {
+    let remaining = spend.amount;
+    const maxDate = addOneDayISO(spend.date);
+
+    // Pass 1: match stablecoin buys on or before spend date (+1 day timezone tolerance)
+    for (const tr of working) {
+      if (remaining <= 1e-6) break;
+      if (tr.type !== 'buy' || tr.coin !== spend.coin || tr.quantity <= 0) continue;
+      if (tr.date > maxDate) continue;
+
+      const used = Math.min(tr.quantity, remaining);
+      const prevQty = tr.quantity;
+      tr.quantity = Number((tr.quantity - used).toFixed(8));
+      if (prevQty > 0 && tr.costsUSD > 0) {
+        tr.costsUSD = Number((tr.costsUSD * (tr.quantity / prevQty)).toFixed(4));
+      }
+      remaining -= used;
+    }
+
+    // Pass 2: if still unconsumed (e.g. timestamp ordering quirk), consume remaining buys of same stablecoin
+    if (remaining > 0.5) {
+      for (const tr of working) {
+        if (remaining <= 1e-6) break;
+        if (tr.type !== 'buy' || tr.coin !== spend.coin || tr.quantity <= 0) continue;
+        const used = Math.min(tr.quantity, remaining);
+        const prevQty = tr.quantity;
+        tr.quantity = Number((tr.quantity - used).toFixed(8));
+        if (prevQty > 0 && tr.costsUSD > 0) {
+          tr.costsUSD = Number((tr.costsUSD * (tr.quantity / prevQty)).toFixed(4));
+        }
+        remaining -= used;
+      }
+    }
+  }
+
+  const finalTrades: ParsedBinanceTrade[] = [];
+  for (const tr of working) {
+    if (STABLECOINS.has(tr.coin) && tr.type === 'buy' && tr.quantity * tr.priceUSD < 0.5) {
+      filteredBridgeCount += 1;
+      continue;
+    }
+    finalTrades.push(tr);
+  }
+
+  return { trades: finalTrades, filteredBridgeCount };
+}
 
 function normHeader(s: string): string {
   return s
@@ -201,6 +281,7 @@ export function parseBinanceSpreadsheet(
     }
 
     const trades: ParsedBinanceTrade[] = [];
+    const stablecoinSpends: StablecoinSpend[] = [];
     for (const [timeKey, legs] of groups.entries()) {
       const opNorms = legs.map((l) => l.op.toLowerCase());
       const isTradeGroup = opNorms.some(
@@ -257,12 +338,16 @@ export function parseBinanceSpreadsheet(
         });
       }
 
-      // Record outflows as sells for non-fiat crypto assets (skipping stablecoin spend leg if buying another crypto)
+      // Record outflows as sells for non-fiat crypto assets (tracking stablecoin bridge spends to neutralize prior USDT/USDC buys)
       const boughtCrypto = inflows.some((i) => !FIAT_COINS.has(i.coin) && !STABLECOINS.has(i.coin));
       for (const out of outflows) {
         if (FIAT_COINS.has(out.coin)) continue;
-        if (STABLECOINS.has(out.coin) && (!includeStablecoins || boughtCrypto)) continue;
         const qty = Math.abs(out.change);
+        if (STABLECOINS.has(out.coin) && boughtCrypto) {
+          stablecoinSpends.push({ coin: out.coin, date: out.dt, amount: qty });
+          continue;
+        }
+        if (STABLECOINS.has(out.coin) && !includeStablecoins) continue;
         const unitUsd = swapValueUsd > 0 ? swapValueUsd / qty : quoteToUsdRate(out.coin, usdBrl, liveQuotes);
         if (unitUsd <= 0) continue;
         trades.push({
@@ -279,7 +364,13 @@ export function parseBinanceSpreadsheet(
     }
 
     trades.sort((a, b) => a.date.localeCompare(b.date) || (a.type === b.type ? 0 : a.type === 'buy' ? -1 : 1));
-    return { format: 'all-statements', trades, skippedRows };
+    const neutralized = neutralizeBridgeStablecoins(trades, stablecoinSpends);
+    return {
+      format: 'all-statements',
+      trades: neutralized.trades,
+      skippedRows,
+      filteredBridgeCount: neutralized.filteredBridgeCount,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -287,6 +378,7 @@ export function parseBinanceSpreadsheet(
   // -------------------------------------------------------------------------
   if ((sampleKeys.has('date(utc)') || sampleKeys.has('data(utc)')) && sampleKeys.has('from') && sampleKeys.has('to')) {
     const trades: ParsedBinanceTrade[] = [];
+    const stablecoinSpends: StablecoinSpend[] = [];
     let skippedRows = 0;
 
     for (let i = 0; i < rows.length; i++) {
@@ -326,7 +418,10 @@ export function parseBinanceSpreadsheet(
         }
       }
 
-      if (
+      if (fromParsed.coin && STABLECOINS.has(fromParsed.coin) && !FIAT_COINS.has(toParsed.coin)) {
+        // Stablecoin spent to convert into BTC/crypto -> neutralize earlier stablecoin purchase
+        stablecoinSpends.push({ coin: fromParsed.coin, date: dt, amount: fromParsed.value });
+      } else if (
         fromParsed.coin &&
         !FIAT_COINS.has(fromParsed.coin) &&
         !STABLECOINS.has(fromParsed.coin)
@@ -349,7 +444,13 @@ export function parseBinanceSpreadsheet(
     }
 
     trades.sort((a, b) => a.date.localeCompare(b.date) || (a.type === b.type ? 0 : a.type === 'buy' ? -1 : 1));
-    return { format: 'convert', trades, skippedRows };
+    const neutralized = neutralizeBridgeStablecoins(trades, stablecoinSpends);
+    return {
+      format: 'convert',
+      trades: neutralized.trades,
+      skippedRows,
+      filteredBridgeCount: neutralized.filteredBridgeCount,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -360,6 +461,7 @@ export function parseBinanceSpreadsheet(
     (sampleKeys.has('price') || sampleKeys.has('preco'))
   ) {
     const trades: ParsedBinanceTrade[] = [];
+    const stablecoinSpends: StablecoinSpend[] = [];
     let skippedRows = 0;
 
     for (let i = 0; i < rows.length; i++) {
@@ -409,6 +511,14 @@ export function parseBinanceSpreadsheet(
       const feeRateUsd = feeCoin === base ? priceUSD : quoteToUsdRate(feeCoin, usdBrl, liveQuotes);
       const costsUSD = Number((Math.abs(feeParsed.value) * feeRateUsd).toFixed(4));
 
+      // Buying crypto using a stablecoin quote (e.g. BUY BTCUSDT) spends that stablecoin
+      if (txType === 'buy' && STABLECOINS.has(quote) && !STABLECOINS.has(base)) {
+        const spentQuote = totalParsed.value > 0 ? totalParsed.value : qty * (rawPrice > 0 ? rawPrice : priceUSD);
+        if (spentQuote > 0) {
+          stablecoinSpends.push({ coin: quote, date: dt, amount: spentQuote });
+        }
+      }
+
       trades.push({
         externalId: `bn_csv_${rawTime || i}_${rawPair}_${txType}_${qty.toFixed(6)}_${priceUSD.toFixed(4)}`,
         coin: base,
@@ -423,7 +533,13 @@ export function parseBinanceSpreadsheet(
     }
 
     trades.sort((a, b) => a.date.localeCompare(b.date) || (a.type === b.type ? 0 : a.type === 'buy' ? -1 : 1));
-    return { format: 'spot-trades', trades, skippedRows };
+    const neutralized = neutralizeBridgeStablecoins(trades, stablecoinSpends);
+    return {
+      format: 'spot-trades',
+      trades: neutralized.trades,
+      skippedRows,
+      filteredBridgeCount: neutralized.filteredBridgeCount,
+    };
   }
 
   // -------------------------------------------------------------------------
