@@ -803,19 +803,33 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
                 </div>
               )}
 
-              <button
-                type="button"
-                onClick={handleConfirmImport}
-                disabled={importing || reconciling}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-teal-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-60"
-              >
-                {importing ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
-                {importing
-                  ? 'Salvando ativos e transações...'
-                  : dedupeStats.fresh.length > 0
-                  ? `Confirmar e Importar ${dedupeStats.fresh.length} Operação(ões) Nova(s)`
-                  : 'Tudo já sincronizado (Fechar)'}
-              </button>
+              {discrepancyReport && discrepancyReport.discrepancies.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={handleReconcileBinance}
+                  disabled={reconciling || importing}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-amber-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-60"
+                >
+                  {reconciling ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+                  {reconciling
+                    ? 'Substituindo histórico antigo pelo saldo real...'
+                    : `Corrigir Divergência e Salvar Saldo Real (${previewBalances.length} moeda(s))`}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleConfirmImport}
+                  disabled={importing || reconciling}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-teal-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-60"
+                >
+                  {importing ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+                  {importing
+                    ? 'Salvando ativos e transações...'
+                    : dedupeStats.fresh.length > 0
+                    ? `Confirmar e Importar ${dedupeStats.fresh.length} Operação(ões) Nova(s)`
+                    : 'Tudo já sincronizado (Fechar)'}
+                </button>
+              )}
             </div>
           )}
         </div>
