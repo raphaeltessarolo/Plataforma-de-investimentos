@@ -699,7 +699,43 @@ export async function syncBinanceAccount(options: {
       );
     }
 
-    // 7. Reconcile remaining balance not explained by fetched trades (e.g. transfers/old deposits/Earn rewards)
+    // 6c. Cross-endpoint dedupe: Binance can occasionally surface the same purchase in both
+    // Fiat/Pix and Convert or Spot (different order IDs, same coin/type/qty within ±1 day).
+    const sourcePriority: Record<string, number> = { Spot: 3, Convert: 2, 'Fiat/Pix': 1, 'Saldo Inicial': 0 };
+    const dateDiffDays = (a: string, b: string) => {
+      const ta = Date.parse(a.slice(0, 10) + 'T00:00:00Z');
+      const tb = Date.parse(b.slice(0, 10) + 'T00:00:00Z');
+      return Number.isNaN(ta) || Number.isNaN(tb) ? 99 : Math.abs(ta - tb) / 86_400_000;
+    };
+    const prioritized = trades
+      .slice()
+      .sort((a, b) => (sourcePriority[b.sourceLabel] || 0) - (sourcePriority[a.sourceLabel] || 0));
+    const dedupedCrossEndpoint: BinanceSyncTrade[] = [];
+    let crossEndpointDupes = 0;
+    for (const tr of prioritized) {
+      const duplicateOfHigher = dedupedCrossEndpoint.some(
+        (kept) =>
+          kept.coin === tr.coin &&
+          kept.type === tr.type &&
+          kept.sourceLabel !== tr.sourceLabel &&
+          dateDiffDays(kept.date, tr.date) <= 1 &&
+          Math.abs(kept.quantity - tr.quantity) <= Math.max(1e-7, Math.max(kept.quantity, tr.quantity) * 0.015)
+      );
+      if (duplicateOfHigher) {
+        crossEndpointDupes += 1;
+        continue;
+      }
+      dedupedCrossEndpoint.push(tr);
+    }
+    trades = dedupedCrossEndpoint;
+    if (crossEndpointDupes > 0) {
+      warnings.push(
+        `${crossEndpointDupes} operação(ões) repetida(s) entre endpoints da Binance (Pix/Convert/Spot) foi(ram) consolidada(s) automaticamente.`
+      );
+    }
+
+    // 7. Reconcile remaining balance differences not explained by fetched trades
+    //    (e.g. transfers, deposits, Earn rewards, or withdrawals/sells older than the 180-day API window)
     const today = new Date().toISOString().slice(0, 10);
     const netByCoin = new Map<string, number>();
     for (const tr of trades) {
@@ -707,17 +743,54 @@ export async function syncBinanceAccount(options: {
     }
 
     let snapshotAdjustmentsCount = 0;
+    const balanceCoinSet = new Set(balances.map((b) => b.coin));
+
     for (const bal of balances) {
       const covered = netByCoin.get(bal.coin) || 0;
-      const missingQty = bal.totalQty - covered;
-      if (missingQty > Math.max(1e-7, bal.totalQty * 0.005) && bal.priceUSD > 0) {
+      const diffQty = bal.totalQty - covered;
+      const tol = Math.max(1e-7, bal.totalQty * 0.005);
+      if (diffQty > tol && bal.priceUSD > 0) {
         trades.push({
           externalId: `bn_snap_${bal.coin}_${bal.totalQty.toFixed(6)}`,
           coin: bal.coin,
           date: today,
           type: 'buy',
-          quantity: Number(missingQty.toFixed(8)),
+          quantity: Number(diffQty.toFixed(8)),
           priceUSD: bal.priceUSD,
+          costsUSD: 0,
+          sourceLabel: 'Saldo Inicial',
+          isSnapshotFallback: true,
+        });
+        snapshotAdjustmentsCount += 1;
+      } else if (-diffQty > tol && bal.priceUSD > 0 && -diffQty * bal.priceUSD >= 1) {
+        trades.push({
+          externalId: `bn_adj_out_${bal.coin}_${bal.totalQty.toFixed(6)}`,
+          coin: bal.coin,
+          date: today,
+          type: 'sell',
+          quantity: Number((-diffQty).toFixed(8)),
+          priceUSD: bal.priceUSD,
+          costsUSD: 0,
+          sourceLabel: 'Saldo Inicial',
+          isSnapshotFallback: true,
+        });
+        snapshotAdjustmentsCount += 1;
+      }
+    }
+
+    // If fetched history left a positive net for a coin whose live Binance balance is now 0,
+    // neutralize it so a clean Binance reconciliation matches actual live holdings.
+    for (const [coin, netQty] of netByCoin.entries()) {
+      if (balanceCoinSet.has(coin) || netQty <= 1e-7) continue;
+      const unitUsd = getCoinUsdPrice(coin, publicTickers, usdBrl);
+      if (unitUsd > 0 && netQty * unitUsd >= 1) {
+        trades.push({
+          externalId: `bn_adj_out_${coin}_0.000000`,
+          coin,
+          date: today,
+          type: 'sell',
+          quantity: Number(netQty.toFixed(8)),
+          priceUSD: unitUsd,
           costsUSD: 0,
           sourceLabel: 'Saldo Inicial',
           isSnapshotFallback: true,

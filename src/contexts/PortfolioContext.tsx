@@ -238,6 +238,7 @@ interface PortfolioContextValue {
   upsertTransaction: (tx: Omit<Transaction, 'id'> & { id?: string }) => Promise<Transaction>;
   bulkAddTransactions: (txs: Array<Omit<Transaction, 'id'>>) => Promise<void>;
   deleteTransaction: (txId: string) => Promise<void>;
+  bulkDeleteTransactions: (txIds: string[]) => Promise<void>;
   resetTransactions: (clearAssetsToo?: boolean) => Promise<void>;
   upsertBroker: (broker: Omit<Broker, 'id'> & { id?: string }) => Promise<Broker>;
   deleteBroker: (brokerId: string) => Promise<void>;
@@ -740,6 +741,43 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
     saveLocalSnapshot,
   ]);
 
+  // Keep Firestore read-through snapshot updated after mutations (deletes, imports, reconciliations)
+  // so mobile PWA launches never flash stale pre-edit balances
+  useEffect(() => {
+    if (loading || !user || !useFirestore || lastLoadSuccessAtRef.current === 0) return;
+    try {
+      localStorage.setItem(
+        firestoreCacheKey,
+        JSON.stringify({
+          ts: Date.now(),
+          assets,
+          transactions,
+          brokers,
+          dividends,
+          emergencyExpenses,
+          plannedIncomes,
+          fundamentalsWatchlist,
+          settings,
+        })
+      );
+    } catch {
+      // ignore quota errors
+    }
+  }, [
+    loading,
+    user,
+    useFirestore,
+    firestoreCacheKey,
+    assets,
+    transactions,
+    brokers,
+    dividends,
+    emergencyExpenses,
+    plannedIncomes,
+    fundamentalsWatchlist,
+    settings,
+  ]);
+
   // Auto-fetch quotes once portfolio assets load
   useEffect(() => {
     if (!loading && assets.length > 0 && !initialQuotesLoaded.current) {
@@ -870,6 +908,13 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
   const deleteTransaction = async (txId: string) => {
     setTransactions((prev) => prev.filter((t) => t.id !== txId));
     await fsDel('transactions', txId);
+  };
+
+  const bulkDeleteTransactions = async (txIds: string[]) => {
+    if (txIds.length === 0) return;
+    const idSet = new Set(txIds);
+    setTransactions((prev) => prev.filter((t) => !idSet.has(t.id)));
+    await fsBatchDel('transactions', txIds);
   };
 
   const resetTransactions = async (clearAssetsToo = false) => {
@@ -1138,6 +1183,7 @@ export function PortfolioProvider({ children }: { children: React.ReactNode }) {
         upsertTransaction,
         bulkAddTransactions,
         deleteTransaction,
+        bulkDeleteTransactions,
         resetTransactions,
         upsertBroker,
         deleteBroker,

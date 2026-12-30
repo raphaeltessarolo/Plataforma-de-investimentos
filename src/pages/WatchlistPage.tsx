@@ -26,6 +26,22 @@ export function WatchlistPage() {
     });
   }, [positions, category, search]);
 
+  const filteredTotals = useMemo(() => {
+    let activeCount = 0;
+    let totalInvestedBRL = 0;
+    let totalCurrentBRL = 0;
+    for (const p of filtered) {
+      if (p.quantity > 0.000001) {
+        activeCount += 1;
+        totalInvestedBRL += p.totalCostBRL;
+        totalCurrentBRL += p.currentValueBRL;
+      }
+    }
+    const pnlBRL = totalCurrentBRL - totalInvestedBRL;
+    const pnlPct = totalInvestedBRL > 0 ? (pnlBRL / totalInvestedBRL) * 100 : 0;
+    return { activeCount, totalInvestedBRL, totalCurrentBRL, pnlBRL, pnlPct };
+  }, [filtered]);
+
   const radarOnlyTickers = useMemo(() => {
     const ownedTickers = new Set(positions.map((p) => p.asset.ticker));
     return fundamentalsWatchlist.filter((f) => !ownedTickers.has(f.ticker));
@@ -82,6 +98,35 @@ export function WatchlistPage() {
           />
         </div>
       </div>
+
+      {/* Filtered Category Subtotal Strip */}
+      {filtered.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-2.5 text-xs">
+          <div className="text-slate-600">
+            Exibindo <strong className="text-slate-900">{filtered.length}</strong> ativo(s) em{' '}
+            <strong className="text-slate-900">{category}</strong>
+            {filteredTotals.activeCount !== filtered.length && (
+              <span className="text-slate-500"> ({filteredTotals.activeCount} com saldo ativo)</span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-4 font-mono-num">
+            <span className="text-slate-600">
+              Investido: <strong className="text-slate-900">{maskCurrency(filteredTotals.totalInvestedBRL)}</strong>
+            </span>
+            <span className="text-slate-600">
+              Saldo Atual: <strong className="text-slate-900">{maskCurrency(filteredTotals.totalCurrentBRL)}</strong>
+            </span>
+            <span
+              className={`font-semibold ${
+                filteredTotals.pnlBRL >= 0 ? 'text-emerald-700' : 'text-red-600'
+              }`}
+            >
+              {filteredTotals.pnlBRL >= 0 ? '+' : ''}
+              {maskCurrency(filteredTotals.pnlBRL)} ({formatPercent(filteredTotals.pnlPct, 2, true)})
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Assets Table */}
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">

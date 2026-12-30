@@ -13,6 +13,8 @@ import {
   Upload,
   Globe,
   Coins,
+  Scale,
+  Info,
 } from 'lucide-react';
 import { Asset } from '../types';
 import { usePortfolio } from '../contexts/PortfolioContext';
@@ -20,21 +22,15 @@ import { useQuotes } from '../contexts/QuotesContext';
 import { useUI } from '../contexts/UIContext';
 import { formatDateBR, formatQuantity, uid } from '../utils/formatters';
 import { ParsedBinanceTrade, parseBinanceSpreadsheet } from '../utils/binanceImport';
+import {
+  BinanceApiBalance,
+  dedupeBinanceTrades,
+  detectBinanceDiscrepancies,
+} from '../utils/binanceReconcile';
 
 interface BinanceSyncModalProps {
   open: boolean;
   onClose: () => void;
-}
-
-interface ApiBalance {
-  coin: string;
-  spotQty: number;
-  earnQty: number;
-  totalQty: number;
-  priceUSD: number;
-  valueUSD: number;
-  valueBRL: number;
-  isStablecoin: boolean;
 }
 
 export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
@@ -45,6 +41,7 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
     upsertBroker,
     bulkUpsertAssets,
     bulkAddTransactions,
+    bulkDeleteTransactions,
     updateSettings,
     effectiveExchangeRate,
   } = usePortfolio();
@@ -60,12 +57,13 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
   const [includeStablecoins, setIncludeStablecoins] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [reconciling, setReconciling] = useState(false);
 
   // Result / Preview state
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
-  const [previewBalances, setPreviewBalances] = useState<ApiBalance[]>([]);
+  const [previewBalances, setPreviewBalances] = useState<BinanceApiBalance[]>([]);
   const [previewTrades, setPreviewTrades] = useState<ParsedBinanceTrade[]>([]);
   const [previewSource, setPreviewSource] = useState<'api' | 'csv' | null>(null);
   const [previewFormatLabel, setPreviewFormatLabel] = useState<string>('');
@@ -85,39 +83,32 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
     };
   }, [open]);
 
-  // Compute deduplication preview against existing portfolio transactions
-  const dedupeStats = useMemo(() => {
-    const existingExtIds = new Set(transactions.map((t) => t.externalId).filter(Boolean) as string[]);
-    const existingByTicker = new Map(assets.map((a) => [a.ticker.toUpperCase(), a.id]));
-    const existingFps = new Map<string, number>();
-    for (const t of transactions) {
-      const fp = `${t.date}|${t.asset_id}|${t.type}|${Number(t.quantity).toFixed(6)}|${Number(t.price).toFixed(4)}`;
-      existingFps.set(fp, (existingFps.get(fp) || 0) + 1);
-    }
+  // Compute snapshot-aware deduplication preview against existing portfolio transactions
+  const dedupeStats = useMemo(
+    () =>
+      dedupeBinanceTrades({
+        previewTrades,
+        previewBalances,
+        previewSource,
+        transactions,
+        assets,
+        brokers,
+      }),
+    [previewTrades, previewBalances, previewSource, transactions, assets, brokers]
+  );
 
-    const fresh: ParsedBinanceTrade[] = [];
-    let duplicates = 0;
-
-    for (const tr of previewTrades) {
-      if (tr.externalId && existingExtIds.has(tr.externalId)) {
-        duplicates += 1;
-        continue;
-      }
-      const aid = existingByTicker.get(tr.coin.toUpperCase());
-      if (aid) {
-        const fp = `${tr.date}|${aid}|${tr.type}|${Number(tr.quantity).toFixed(6)}|${Number(tr.priceUSD).toFixed(4)}`;
-        const count = existingFps.get(fp) || 0;
-        if (count > 0) {
-          existingFps.set(fp, count - 1);
-          duplicates += 1;
-          continue;
-        }
-      }
-      fresh.push(tr);
-    }
-
-    return { fresh, duplicates };
-  }, [previewTrades, transactions, assets]);
+  // Compare InvestDash's current Binance holdings vs. live Spot+Earn balances returned by Binance API
+  const discrepancyReport = useMemo(() => {
+    if (previewSource !== 'api') return null;
+    return detectBinanceDiscrepancies({
+      previewBalances,
+      transactions,
+      assets,
+      brokers,
+      usdBrl: syncUsdBrl || effectiveExchangeRate,
+      liveQuotes: quotes,
+    });
+  }, [previewSource, previewBalances, transactions, assets, brokers, syncUsdBrl, effectiveExchangeRate, quotes]);
 
   if (!open) return null;
 
@@ -230,6 +221,79 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
     e.target.value = '';
   };
 
+  const persistBinanceTrades = async (tradesToSave: ParsedBinanceTrade[], replaceOldTxIds: string[] = []) => {
+    // 1. Resolve or auto-create "Binance" broker
+    let binanceBroker = brokers.find((b) => b.name.toLowerCase().includes('binance'));
+    if (!binanceBroker) {
+      binanceBroker = await upsertBroker({ name: 'Binance' });
+    }
+
+    // 2. Resolve or create Crypto assets (all priced in USD so InvestDash converts automatically via live USDBRL)
+    const byTicker = new Map(assets.map((a) => [a.ticker.toUpperCase(), a]));
+    const balPriceMap = new Map(previewBalances.map((b) => [b.coin.toUpperCase(), b.priceUSD]));
+    const newAssets: Asset[] = [];
+
+    for (const tr of tradesToSave) {
+      const ticker = tr.coin.toUpperCase();
+      if (!byTicker.has(ticker)) {
+        const livePrice = balPriceMap.get(ticker) || quotes[ticker]?.price || tr.priceUSD;
+        const isStable = ['USDT', 'USDC', 'FDUSD', 'BUSD', 'DAI', 'TUSD', 'USDE', 'RLUSD'].includes(ticker);
+        const created: Asset = {
+          id: uid('ast'),
+          ticker,
+          name: isStable ? `${ticker} (Stablecoin USD)` : `${ticker} (Cripto)`,
+          type: isStable ? 'Stablecoin' : 'Criptomoeda',
+          category: 'Cripto',
+          sector: isStable ? 'Stablecoin / Caixa USD' : 'Criptoativos',
+          isEmergencyReserve: false,
+          currency: 'USD',
+          currentPrice: livePrice,
+        };
+        byTicker.set(ticker, created);
+        newAssets.push(created);
+      }
+    }
+
+    if (newAssets.length > 0) {
+      await bulkUpsertAssets(newAssets);
+    }
+
+    // 3. Optionally replace stale Binance-managed transactions (never touches other brokers)
+    if (replaceOldTxIds.length > 0) {
+      await bulkDeleteTransactions(replaceOldTxIds);
+    }
+
+    // 4. Persist transactions in batch
+    const txPayload = tradesToSave.map((tr) => ({
+      asset_id: byTicker.get(tr.coin.toUpperCase())!.id,
+      broker_id: binanceBroker!.id,
+      type: tr.type,
+      date: tr.date,
+      quantity: tr.quantity,
+      price: tr.priceUSD,
+      costs: tr.costsUSD,
+      externalId: tr.externalId,
+    }));
+
+    if (txPayload.length > 0) {
+      await bulkAddTransactions(txPayload);
+    }
+    await updateSettings({ lastTransactionsImport: new Date().toISOString() });
+
+    // Refresh live Binance public USD quotes immediately
+    const syncedCoins = Array.from(
+      new Set([
+        ...tradesToSave.map((t) => t.coin.toUpperCase()),
+        ...previewBalances.map((b) => b.coin.toUpperCase()),
+      ])
+    );
+    if (syncedCoins.length > 0) {
+      refreshQuotes(syncedCoins);
+    }
+
+    return txPayload.length;
+  };
+
   const handleConfirmImport = async () => {
     if (dedupeStats.fresh.length === 0) {
       notify('Todas as operações da Binance já estão importadas na sua carteira!', 'info');
@@ -239,63 +303,9 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
 
     setImporting(true);
     try {
-      // 1. Resolve or auto-create "Binance" broker
-      let binanceBroker = brokers.find((b) => b.name.toLowerCase().includes('binance'));
-      if (!binanceBroker) {
-        binanceBroker = await upsertBroker({ name: 'Binance' });
-      }
-
-      // 2. Resolve or create Crypto assets (all priced in USD so InvestDash converts automatically via live USDBRL)
-      const byTicker = new Map(assets.map((a) => [a.ticker.toUpperCase(), a]));
-      const balPriceMap = new Map(previewBalances.map((b) => [b.coin.toUpperCase(), b.priceUSD]));
-      const newAssets: Asset[] = [];
-
-      for (const tr of dedupeStats.fresh) {
-        const ticker = tr.coin.toUpperCase();
-        if (!byTicker.has(ticker)) {
-          const livePrice = balPriceMap.get(ticker) || quotes[ticker]?.price || tr.priceUSD;
-          const isStable = ['USDT', 'USDC', 'FDUSD', 'BUSD', 'DAI', 'TUSD', 'USDE', 'RLUSD'].includes(ticker);
-          const created: Asset = {
-            id: uid('ast'),
-            ticker,
-            name: isStable ? `${ticker} (Stablecoin USD)` : `${ticker} (Cripto)`,
-            type: isStable ? 'Stablecoin' : 'Criptomoeda',
-            category: 'Cripto',
-            sector: isStable ? 'Stablecoin / Caixa USD' : 'Criptoativos',
-            isEmergencyReserve: false,
-            currency: 'USD',
-            currentPrice: livePrice,
-          };
-          byTicker.set(ticker, created);
-          newAssets.push(created);
-        }
-      }
-
-      if (newAssets.length > 0) {
-        await bulkUpsertAssets(newAssets);
-      }
-
-      // 3. Persist deduplicated transactions in batch
-      const txPayload = dedupeStats.fresh.map((tr) => ({
-        asset_id: byTicker.get(tr.coin.toUpperCase())!.id,
-        broker_id: binanceBroker!.id,
-        type: tr.type,
-        date: tr.date,
-        quantity: tr.quantity,
-        price: tr.priceUSD,
-        costs: tr.costsUSD,
-        externalId: tr.externalId,
-      }));
-
-      await bulkAddTransactions(txPayload);
-      await updateSettings({ lastTransactionsImport: new Date().toISOString() });
-
-      // Refresh live Binance public USD quotes immediately
-      const syncedCoins = Array.from(new Set(dedupeStats.fresh.map((t) => t.coin.toUpperCase())));
-      refreshQuotes(syncedCoins);
-
+      const savedCount = await persistBinanceTrades(dedupeStats.fresh);
       notify(
-        `Binance sincronizada: ${txPayload.length} operação(ões) importada(s)${
+        `Binance sincronizada: ${savedCount} operação(ões) importada(s)${
           dedupeStats.duplicates > 0 ? ` · ${dedupeStats.duplicates} duplicada(s) evitada(s)` : ''
         }.`,
         'success'
@@ -305,6 +315,24 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
       notify('Erro ao salvar operações da Binance no banco de dados.', 'error');
     } finally {
       setImporting(false);
+    }
+  };
+
+  const handleReconcileBinance = async () => {
+    if (!discrepancyReport) return;
+    setReconciling(true);
+    try {
+      const oldCount = discrepancyReport.binanceTxIdsToReplace.length;
+      const savedCount = await persistBinanceTrades(previewTrades, discrepancyReport.binanceTxIdsToReplace);
+      notify(
+        `Binance reconciliada com o saldo real: ${oldCount} registro(s) antigo(s) substituído(s) por ${savedCount} operação(ões) limpa(s).`,
+        'success'
+      );
+      onClose();
+    } catch {
+      notify('Erro ao reconciliar transações da Binance no banco de dados.', 'error');
+    } finally {
+      setReconciling(false);
     }
   };
 
@@ -544,6 +572,110 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
                 )}
               </div>
 
+              {/* Live Discrepancy Diagnostic & 1-Click Reconciliation (API mode) */}
+              {discrepancyReport && discrepancyReport.discrepancies.length > 0 && (
+                <div className="space-y-2.5 rounded-xl border border-amber-300 bg-amber-50/90 p-3.5 text-xs text-amber-950">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="flex items-start gap-2">
+                      <Scale className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                      <div>
+                        <div className="font-bold text-amber-950">
+                          Divergência detectada entre o InvestDash e o saldo real da Binance
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-amber-900">
+                          InvestDash (Binance):{' '}
+                          <strong className="font-mono-num">{maskCurrency(discrepancyReport.totalAppBRL)}</strong>
+                          {' · '}Binance Real:{' '}
+                          <strong className="font-mono-num">{maskCurrency(discrepancyReport.totalBinanceBRL)}</strong>
+                          {' · '}Diferença:{' '}
+                          <strong
+                            className={`font-mono-num ${
+                              discrepancyReport.totalDiffBRL > 0 ? 'text-red-700' : 'text-teal-800'
+                            }`}
+                          >
+                            {discrepancyReport.totalDiffBRL > 0 ? '+' : ''}
+                            {maskCurrency(discrepancyReport.totalDiffBRL)}
+                          </strong>
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="max-h-32 overflow-y-auto rounded-lg border border-amber-200 bg-white/90">
+                    <table className="w-full text-left text-[11px] tabular-nums">
+                      <thead className="border-b border-amber-100 bg-amber-50/70 text-[10px] uppercase text-amber-900">
+                        <tr>
+                          <th className="px-2.5 py-1.5">Moeda</th>
+                          <th className="px-2 py-1.5 text-right">No InvestDash</th>
+                          <th className="px-2 py-1.5 text-right">Na Binance</th>
+                          <th className="px-2.5 py-1.5 text-right">Diferença (R$)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-amber-100">
+                        {discrepancyReport.discrepancies.map((d) => (
+                          <tr key={d.coin}>
+                            <td className="px-2.5 py-1.5 font-mono-num font-bold text-slate-900">
+                              {d.coin}
+                              {d.isStablecoin && d.binanceQty <= 1e-7 && d.appQty > 0 && (
+                                <span className="ml-1.5 rounded bg-red-100 px-1 py-0.5 text-[9px] font-semibold text-red-700">
+                                  Bridge antigo
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-2 py-1.5 text-right font-mono-num text-slate-700">
+                              {formatQuantity(d.appQty)}
+                            </td>
+                            <td className="px-2 py-1.5 text-right font-mono-num text-slate-700">
+                              {formatQuantity(d.binanceQty)}
+                            </td>
+                            <td
+                              className={`px-2.5 py-1.5 text-right font-mono-num font-bold ${
+                                d.diffBRL > 0 ? 'text-red-700' : 'text-teal-700'
+                              }`}
+                            >
+                              {d.diffBRL > 0 ? '+' : ''}
+                              {maskCurrency(d.diffBRL)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleReconcileBinance}
+                    disabled={reconciling || importing}
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-bold text-white shadow-2xs transition hover:bg-amber-700 disabled:opacity-60"
+                  >
+                    {reconciling ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                    {reconciling
+                      ? 'Reconciliando histórico limpo da Binance...'
+                      : 'Corrigir e Reimportar Histórico Limpo da Binance'}
+                  </button>
+                  <p className="text-[10px] leading-relaxed text-amber-900/90">
+                    Substitui apenas os {discrepancyReport.binanceTxIdsToReplace.length} lançamento(s) antigos da corretora{' '}
+                    <strong>Binance</strong> pelo histórico limpo reconciliado (sem compras duplicadas de dólar/bridge ou saldos repetidos). Outras corretoras não são alteradas.
+                  </p>
+                </div>
+              )}
+
+              {/* Non-Binance crypto holdings transparency note */}
+              {discrepancyReport && discrepancyReport.otherBrokerHoldings.length > 0 && (
+                <div className="flex items-start gap-2 rounded-lg border border-sky-200 bg-sky-50/80 p-2.5 text-[11px] text-sky-950">
+                  <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-700" />
+                  <div>
+                    <span className="font-semibold">
+                      Cripto registrada fora da corretora Binance ({maskCurrency(discrepancyReport.otherBrokerTotalBRL)}):
+                    </span>{' '}
+                    {discrepancyReport.otherBrokerHoldings
+                      .map((h) => `${h.coin} (${h.brokerLabel}: ${maskCurrency(h.valueBRL)})`)
+                      .join(' · ')}
+                    . Esses lançamentos somam no total de Cripto do Dashboard e não são apagados pela sincronização da Binance.
+                  </div>
+                </div>
+              )}
+
               {/* Balances preview (API mode) */}
               {previewBalances.length > 0 && (
                 <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-200 bg-white">
@@ -629,14 +761,14 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
               <button
                 type="button"
                 onClick={handleConfirmImport}
-                disabled={importing}
+                disabled={importing || reconciling}
                 className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-teal-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-60"
               >
                 {importing ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
                 {importing
                   ? 'Salvando ativos e transações...'
                   : dedupeStats.fresh.length > 0
-                  ? `Confirmar e Importar ${dedupeStats.fresh.length} Operação(ões) da Binance`
+                  ? `Confirmar e Importar ${dedupeStats.fresh.length} Operação(ões) Nova(s)`
                   : 'Tudo já sincronizado (Fechar)'}
               </button>
             </div>
