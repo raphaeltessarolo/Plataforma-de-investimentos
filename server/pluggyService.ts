@@ -623,3 +623,306 @@ export async function fetchPluggyInvestmentsPreview(extraItemsInput?: Array<{ it
     warnings,
   };
 }
+
+export interface PluggyTransactionTarget {
+  id: string;
+  ticker: string;
+  name: string;
+  institutionName: string;
+  isFixedUnitPosition: boolean;
+  unitPrice: number;
+}
+
+export interface PluggyNormalizedTransaction {
+  id: string;
+  investmentId: string;
+  ticker: string;
+  assetName: string;
+  institutionName: string;
+  date: string; // YYYY-MM-DD (operation date)
+  tradeDate?: string; // YYYY-MM-DD (settlement date)
+  type: 'buy' | 'sell';
+  rawType: string;
+  movementType: string;
+  quantity: number;
+  price: number;
+  amount: number;
+  costs: number;
+  description?: string;
+  brokerageNumber?: string;
+}
+
+export interface PluggyTransactionsResponse {
+  ok: boolean;
+  fetchedAt: string;
+  dateFrom: string;
+  dateTo: string;
+  transactions: PluggyNormalizedTransaction[];
+  perInvestmentCounts: Record<string, number>;
+  skippedNonTradeCount: number;
+  warnings: string[];
+  error?: string;
+}
+
+function getTodayIsoUTC(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function shiftMonthsIsoUTC(isoDate: string, monthsDelta: number): string {
+  const [y, m, d] = isoDate.slice(0, 10).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1 + monthsDelta, d));
+  return dt.toISOString().slice(0, 10);
+}
+
+function clampServerDateRange12m(rawFrom?: string, rawTo?: string): { dateFrom: string; dateTo: string } {
+  const today = getTodayIsoUTC();
+  const minAllowed = shiftMonthsIsoUTC(today, -12);
+
+  const validIso = (s?: string) => (s && /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : undefined);
+  let dateTo = validIso(rawTo) || today;
+  if (dateTo > today) dateTo = today;
+  if (dateTo < minAllowed) dateTo = minAllowed;
+
+  let dateFrom = validIso(rawFrom) || shiftMonthsIsoUTC(today, -3);
+  if (dateFrom < minAllowed) dateFrom = minAllowed;
+  if (dateFrom > dateTo) dateFrom = dateTo;
+
+  return { dateFrom, dateTo };
+}
+
+function sumPluggyExpenses(expenses: any): number {
+  if (!expenses || typeof expenses !== 'object') return 0;
+  const fields = [
+    'brokerageFee',
+    'settlementFee',
+    'stockExchangeFee',
+    'clearingFee',
+    'custodyFee',
+    'tradingAssetsNoticeFee',
+    'serviceTax',
+    'operatingFee',
+    'other',
+  ];
+  let total = 0;
+  for (const f of fields) {
+    const v = Number(expenses[f]);
+    if (Number.isFinite(v) && v > 0) total += v;
+  }
+  return Number(total.toFixed(2));
+}
+
+async function fetchSingleInvestmentTransactionsRaw(
+  investmentId: string,
+  dateFrom: string,
+  dateTo: string
+): Promise<any[]> {
+  const all: any[] = [];
+  const encId = encodeURIComponent(investmentId);
+
+  try {
+    let path = `/v2/investments/${encId}/transactions?dateFrom=${encodeURIComponent(dateFrom)}&dateTo=${encodeURIComponent(dateTo)}`;
+    for (let pageGuard = 0; pageGuard < 15; pageGuard++) {
+      const data = await pluggyGet<{ results?: any[]; next?: string | null }>(path);
+      if (Array.isArray(data?.results)) {
+        all.push(...data.results);
+      }
+      if (!data?.next) break;
+      path = data.next.startsWith('/')
+        ? data.next
+        : data.next.startsWith('?')
+        ? `/v2/investments/${encId}/transactions${data.next}`
+        : `/v2/investments/${encId}/transactions?${data.next}`;
+    }
+    return all;
+  } catch (err: any) {
+    if (err?.status !== 404 && err?.status !== 405) throw err;
+    let page = 1;
+    let totalPages = 1;
+    while (page <= totalPages && page <= 15) {
+      const data = await pluggyGet<{ results?: any[]; totalPages?: number }>(
+        `/investments/${encId}/transactions?from=${encodeURIComponent(dateFrom)}&to=${encodeURIComponent(dateTo)}&page=${page}&pageSize=500`
+      );
+      if (Array.isArray(data?.results)) all.push(...data.results);
+      totalPages = Number(data?.totalPages || 1);
+      page += 1;
+    }
+    return all;
+  }
+}
+
+function normalizePluggyTransaction(
+  raw: any,
+  target: PluggyTransactionTarget
+): PluggyNormalizedTransaction | null {
+  const rawType = String(raw?.type || '').toUpperCase();
+  const movementType = String(raw?.movementType || '').toUpperCase();
+
+  // Only keep real buy/application and sell/redemption operations (skip TAX, INCOME/dividend, etc.)
+  let side: 'buy' | 'sell' | null = null;
+  if (rawType === 'BUY') {
+    side = 'buy';
+  } else if (rawType === 'SELL') {
+    side = 'sell';
+  } else if (rawType === 'TRANSFER' || rawType === '') {
+    if (movementType === 'CREDIT') side = 'buy';
+    else if (movementType === 'DEBIT') side = 'sell';
+  }
+  if (!side) return null;
+
+  const date = toIsoDate(raw?.date) || toIsoDate(raw?.tradeDate);
+  if (!date) return null;
+  const tradeDate = toIsoDate(raw?.tradeDate);
+
+  const rawQty = Math.abs(toFiniteNum(raw?.quantity, 0));
+  const rawVal = Math.abs(toFiniteNum(raw?.value, 0));
+  const rawAmount = Math.abs(toFiniteNum(raw?.amount, 0));
+  const rawNet = Math.abs(toFiniteNum(raw?.netAmount, 0));
+  const totalVal = rawAmount > 0 ? rawAmount : rawNet > 0 ? rawNet : rawQty * rawVal;
+
+  let quantity = 0;
+  let price = 0;
+
+  if (!target.isFixedUnitPosition && rawQty > 0) {
+    quantity = rawQty;
+    price = rawVal > 0 ? rawVal : totalVal > 0 ? totalVal / rawQty : target.unitPrice;
+  } else if (rawQty > 0 && rawVal > 0 && Math.abs(rawQty * rawVal - totalVal) <= Math.max(2, totalVal * 0.1)) {
+    quantity = rawQty;
+    price = rawVal;
+  } else if (totalVal > 0) {
+    // Fixed income / fund application or redemption reported by monetary amount
+    quantity = 1;
+    price = totalVal;
+  } else if (rawQty > 0 && target.unitPrice > 0) {
+    quantity = rawQty;
+    price = target.unitPrice;
+  }
+
+  if (quantity <= 0 || price <= 0) return null;
+
+  const costs = sumPluggyExpenses(raw?.expenses);
+  const txId = String(raw?.id || `${target.id}_${date}_${side}_${quantity}_${price}`);
+
+  return {
+    id: txId,
+    investmentId: target.id,
+    ticker: target.ticker,
+    assetName: target.name,
+    institutionName: target.institutionName,
+    date,
+    ...(tradeDate ? { tradeDate } : {}),
+    type: side,
+    rawType: rawType || (side === 'buy' ? 'BUY' : 'SELL'),
+    movementType: movementType || (side === 'buy' ? 'CREDIT' : 'DEBIT'),
+    quantity: Number(quantity.toFixed(6)),
+    price: Number(price.toFixed(6)),
+    amount: Number((totalVal > 0 ? totalVal : quantity * price).toFixed(2)),
+    costs,
+    ...(raw?.description ? { description: String(raw.description).trim() } : {}),
+    ...(raw?.brokerageNumber ? { brokerageNumber: String(raw.brokerageNumber).trim() } : {}),
+  };
+}
+
+export async function fetchPluggyInvestmentTransactions(params: {
+  targets: PluggyTransactionTarget[];
+  dateFrom?: string;
+  dateTo?: string;
+}): Promise<PluggyTransactionsResponse> {
+  const fetchedAt = new Date().toISOString();
+  const { dateFrom, dateTo } = clampServerDateRange12m(params.dateFrom, params.dateTo);
+  const status = getPluggyServerStatus();
+
+  if (!status.configuredViaEnv) {
+    return {
+      ok: false,
+      fetchedAt,
+      dateFrom,
+      dateTo,
+      transactions: [],
+      perInvestmentCounts: {},
+      skippedNonTradeCount: 0,
+      warnings: [],
+      error: 'Credenciais do Pluggy não configuradas no Render.',
+    };
+  }
+
+  const targets = Array.isArray(params.targets) ? params.targets.slice(0, 60) : [];
+  if (targets.length === 0) {
+    return {
+      ok: true,
+      fetchedAt,
+      dateFrom,
+      dateTo,
+      transactions: [],
+      perInvestmentCounts: {},
+      skippedNonTradeCount: 0,
+      warnings: [],
+    };
+  }
+
+  try {
+    await getPluggyApiKey(false);
+  } catch (err: any) {
+    return {
+      ok: false,
+      fetchedAt,
+      dateFrom,
+      dateTo,
+      transactions: [],
+      perInvestmentCounts: {},
+      skippedNonTradeCount: 0,
+      warnings: [],
+      error: err?.message || 'Erro ao autenticar na API do Pluggy.',
+    };
+  }
+
+  const allTransactions: PluggyNormalizedTransaction[] = [];
+  const perInvestmentCounts: Record<string, number> = {};
+  const warnings: string[] = [];
+  let skippedNonTradeCount = 0;
+
+  // Fetch with concurrency = 4 to keep it fast and gentle on rate limits
+  const concurrency = 4;
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < targets.length) {
+      const idx = cursor++;
+      const target = targets[idx];
+      try {
+        const rawList = await fetchSingleInvestmentTransactionsRaw(target.id, dateFrom, dateTo);
+        let kept = 0;
+        for (const rawTx of rawList) {
+          const norm = normalizePluggyTransaction(rawTx, target);
+          if (norm) {
+            if (norm.date >= dateFrom && norm.date <= dateTo) {
+              allTransactions.push(norm);
+              kept += 1;
+            }
+          } else {
+            skippedNonTradeCount += 1;
+          }
+        }
+        perInvestmentCounts[target.id] = kept;
+      } catch (err: any) {
+        perInvestmentCounts[target.id] = 0;
+        warnings.push(`${target.ticker}: ${err?.message || 'erro ao ler transações'}`);
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, () => worker()));
+
+  allTransactions.sort((a, b) => b.date.localeCompare(a.date) || a.ticker.localeCompare(b.ticker));
+
+  return {
+    ok: true,
+    fetchedAt,
+    dateFrom,
+    dateTo,
+    transactions: allTransactions,
+    perInvestmentCounts,
+    skippedNonTradeCount,
+    warnings,
+  };
+}
+

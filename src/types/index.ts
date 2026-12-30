@@ -114,6 +114,10 @@ export type PluggyInvestmentGroup =
   | 'previdencia'
   | 'outros';
 
+export type PluggySyncMode = 'positions' | 'transactions';
+
+export type PluggyTxPeriodPreset = '30d' | '3m' | '6m' | '12m' | 'custom';
+
 export interface PluggyExtraItem {
   itemId: string;
   label?: string;
@@ -127,6 +131,10 @@ export interface PluggyPreferences {
   ignoreZeroBalance: boolean;
   includeDifferences: boolean;
   extraItems: PluggyExtraItem[];
+  syncMode?: PluggySyncMode;
+  txPeriodPreset?: PluggyTxPeriodPreset;
+  txCustomFrom?: string;
+  txCustomTo?: string;
   lastSyncedAt?: string;
 }
 

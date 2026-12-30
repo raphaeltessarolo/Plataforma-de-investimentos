@@ -14,7 +14,11 @@ import {
   searchMarketTickers,
 } from './server/marketService.js';
 import { getBinanceServerStatus, syncBinanceAccount } from './server/binanceService.js';
-import { fetchPluggyInvestmentsPreview, getPluggyServerStatus } from './server/pluggyService.js';
+import {
+  fetchPluggyInvestmentsPreview,
+  fetchPluggyInvestmentTransactions,
+  getPluggyServerStatus,
+} from './server/pluggyService.js';
 import {
   exportPortfolioToElderSheet,
   getElderFundamentosData,
@@ -272,6 +276,40 @@ async function startServer() {
         investments: [],
         warnings: [],
         error: err?.message || 'Erro ao consultar investimentos no Pluggy',
+      });
+    }
+  });
+
+  app.post('/api/pluggy/transactions', async (req, res) => {
+    try {
+      const targets = Array.isArray(req.body?.targets)
+        ? req.body.targets
+            .filter((t: any) => t && typeof t.id === 'string' && t.id.trim())
+            .map((t: any) => ({
+              id: String(t.id).trim(),
+              ticker: String(t.ticker || '').trim(),
+              name: String(t.name || '').trim(),
+              institutionName: String(t.institutionName || 'Pluggy').trim(),
+              isFixedUnitPosition: Boolean(t.isFixedUnitPosition),
+              unitPrice: Number(t.unitPrice || 0) || 0,
+            }))
+        : [];
+      const dateFrom = typeof req.body?.dateFrom === 'string' ? req.body.dateFrom.trim() : undefined;
+      const dateTo = typeof req.body?.dateTo === 'string' ? req.body.dateTo.trim() : undefined;
+
+      const result = await fetchPluggyInvestmentTransactions({ targets, dateFrom, dateTo });
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({
+        ok: false,
+        fetchedAt: new Date().toISOString(),
+        dateFrom: '',
+        dateTo: '',
+        transactions: [],
+        perInvestmentCounts: {},
+        skippedNonTradeCount: 0,
+        warnings: [],
+        error: err?.message || 'Erro ao consultar transações de investimentos no Pluggy',
       });
     }
   });

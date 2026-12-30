@@ -5,6 +5,9 @@ import {
   FixedIncomeIndexer,
   PluggyInvestmentGroup,
   PluggyPreferences,
+  PluggySyncMode,
+  PluggyTxPeriodPreset,
+  Transaction,
 } from '../types';
 
 export interface PluggyGroupMeta {
@@ -33,6 +36,8 @@ export const DEFAULT_PLUGGY_PREFERENCES: PluggyPreferences = {
   ignoreZeroBalance: true,
   includeDifferences: false,
   extraItems: [],
+  syncMode: 'positions',
+  txPeriodPreset: '3m',
 };
 
 export interface PluggyNormalizedInvestment {
@@ -92,6 +97,14 @@ export function normalizePluggyPreferences(
     ? raw.enabledGroups.filter((g): g is PluggyInvestmentGroup => validGroupIds.has(g))
     : DEFAULT_PLUGGY_PREFERENCES.enabledGroups;
 
+  const validModes = new Set<PluggySyncMode>(['positions', 'transactions']);
+  const syncMode: PluggySyncMode =
+    raw?.syncMode && validModes.has(raw.syncMode) ? raw.syncMode : 'positions';
+
+  const validPresets = new Set<PluggyTxPeriodPreset>(['30d', '3m', '6m', '12m', 'custom']);
+  const txPeriodPreset: PluggyTxPeriodPreset =
+    raw?.txPeriodPreset && validPresets.has(raw.txPeriodPreset) ? raw.txPeriodPreset : '3m';
+
   return {
     enabledGroups,
     excludedInvestmentIds: Array.isArray(raw?.excludedInvestmentIds)
@@ -119,6 +132,14 @@ export function normalizePluggyPreferences(
             ...(i.label?.trim() ? { label: i.label.trim() } : {}),
           }))
       : [],
+    syncMode,
+    txPeriodPreset,
+    ...(raw?.txCustomFrom && /^\d{4}-\d{2}-\d{2}$/.test(raw.txCustomFrom)
+      ? { txCustomFrom: raw.txCustomFrom }
+      : {}),
+    ...(raw?.txCustomTo && /^\d{4}-\d{2}-\d{2}$/.test(raw.txCustomTo)
+      ? { txCustomTo: raw.txCustomTo }
+      : {}),
     ...(raw?.lastSyncedAt ? { lastSyncedAt: raw.lastSyncedAt } : {}),
   };
 }
@@ -334,3 +355,197 @@ export function setVisibleSelectionPreference(
     includedInvestmentIds: Array.from(included),
   };
 }
+
+/* ============================================================================
+ * TRANSAÇÕES INDIVIDUAIS (PERÍODO DENTRO DOS 12 MESES + ANTI-DUPLICAÇÃO)
+ * ============================================================================ */
+
+export interface PluggyNormalizedTransaction {
+  id: string;
+  investmentId: string;
+  ticker: string;
+  assetName: string;
+  institutionName: string;
+  date: string;
+  tradeDate?: string;
+  type: 'buy' | 'sell';
+  rawType: string;
+  movementType: string;
+  quantity: number;
+  price: number;
+  amount: number;
+  costs: number;
+  description?: string;
+  brokerageNumber?: string;
+}
+
+export type PluggyTxReconcileStatus = 'new' | 'duplicate_pluggy' | 'duplicate_local';
+
+export interface ReconciledPluggyTransaction {
+  tx: PluggyNormalizedTransaction;
+  investment: PluggyNormalizedInvestment | null;
+  matchedAsset: Asset | null;
+  status: PluggyTxReconcileStatus;
+  selectable: boolean;
+  reason?: string;
+}
+
+function shiftDaysIso(isoDate: string, daysDelta: number): string {
+  const [y, m, d] = isoDate.slice(0, 10).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + daysDelta));
+  return dt.toISOString().slice(0, 10);
+}
+
+function shiftMonthsIso(isoDate: string, monthsDelta: number): string {
+  const [y, m, d] = isoDate.slice(0, 10).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1 + monthsDelta, d));
+  return dt.toISOString().slice(0, 10);
+}
+
+function absDaysDiffIso(aIso: string, bIso: string): number {
+  const a = new Date(aIso.slice(0, 10) + 'T00:00:00Z').getTime();
+  const b = new Date(bIso.slice(0, 10) + 'T00:00:00Z').getTime();
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 999999;
+  return Math.abs(Math.round((a - b) / 86_400_000));
+}
+
+export function resolvePluggyTxDateRange(
+  prefs: PluggyPreferences,
+  todayIso: string
+): { dateFrom: string; dateTo: string; minDate: string; maxDate: string } {
+  const maxDate = todayIso.slice(0, 10);
+  const minDate = shiftMonthsIso(maxDate, -12);
+  const preset = prefs.txPeriodPreset || '3m';
+
+  let dateFrom = shiftMonthsIso(maxDate, -3);
+  let dateTo = maxDate;
+
+  if (preset === '30d') {
+    dateFrom = shiftDaysIso(maxDate, -30);
+  } else if (preset === '3m') {
+    dateFrom = shiftMonthsIso(maxDate, -3);
+  } else if (preset === '6m') {
+    dateFrom = shiftMonthsIso(maxDate, -6);
+  } else if (preset === '12m') {
+    dateFrom = minDate;
+  } else if (preset === 'custom') {
+    dateFrom = prefs.txCustomFrom || shiftMonthsIso(maxDate, -3);
+    dateTo = prefs.txCustomTo || maxDate;
+  }
+
+  // Strictly clamp inside [today - 12 months, today]
+  if (dateTo > maxDate) dateTo = maxDate;
+  if (dateTo < minDate) dateTo = minDate;
+  if (dateFrom < minDate) dateFrom = minDate;
+  if (dateFrom > dateTo) dateFrom = dateTo;
+
+  return { dateFrom, dateTo, minDate, maxDate };
+}
+
+/**
+ * Returns investments eligible for fetching individual transactions,
+ * respecting the user's saved class & per-investment preferences (including already-synced holdings).
+ */
+export function getEligibleInvestmentsForTransactions(
+  reconciled: ReconciledPluggyInvestment[],
+  prefs: PluggyPreferences
+): ReconciledPluggyInvestment[] {
+  const enabledGroupSet = new Set(prefs.enabledGroups);
+  const excludedSet = new Set(prefs.excludedInvestmentIds);
+  const includedSet = new Set(prefs.includedInvestmentIds);
+
+  return reconciled.filter((r) => {
+    if (prefs.ignoreZeroBalance && r.status === 'zero') return false;
+    if (excludedSet.has(r.inv.id)) return false;
+    if (includedSet.has(r.inv.id)) return true;
+    return enabledGroupSet.has(r.inv.group);
+  });
+}
+
+export function reconcilePluggyTransactions(params: {
+  pluggyTransactions: PluggyNormalizedTransaction[];
+  investments: PluggyNormalizedInvestment[];
+  assets: Asset[];
+  existingTransactions: Transaction[];
+}): ReconciledPluggyTransaction[] {
+  const { pluggyTransactions, investments, assets, existingTransactions } = params;
+
+  const invMap = new Map(investments.map((i) => [i.id, i]));
+  const existingExternalIds = new Set(
+    existingTransactions.map((t) => t.externalId).filter(Boolean) as string[]
+  );
+
+  const txByAssetId = new Map<string, Transaction[]>();
+  for (const t of existingTransactions) {
+    const arr = txByAssetId.get(t.asset_id) || [];
+    arr.push(t);
+    txByAssetId.set(t.asset_id, arr);
+  }
+
+  const matchedAssetCache = new Map<string, Asset | null>();
+  const getMatchedAsset = (invId: string): Asset | null => {
+    if (matchedAssetCache.has(invId)) return matchedAssetCache.get(invId) ?? null;
+    const inv = invMap.get(invId) || null;
+    const matched = inv ? findMatchingLocalAsset(inv, assets) : null;
+    matchedAssetCache.set(invId, matched);
+    return matched;
+  };
+
+  return pluggyTransactions.map((tx) => {
+    const investment = invMap.get(tx.investmentId) || null;
+    const matchedAsset = getMatchedAsset(tx.investmentId);
+    const extId = `pluggy_tx:${tx.id}`;
+
+    if (existingExternalIds.has(extId)) {
+      return {
+        tx,
+        investment,
+        matchedAsset,
+        status: 'duplicate_pluggy',
+        selectable: false,
+        reason: 'Já importada do Pluggy',
+      };
+    }
+
+    if (matchedAsset) {
+      const localList = txByAssetId.get(matchedAsset.id) || [];
+      const txTotal = tx.quantity * tx.price;
+      const dupLocal = localList.find((lt) => {
+        if (lt.type !== tx.type) return false;
+        const dayDiff = Math.min(
+          absDaysDiffIso(lt.date, tx.date),
+          tx.tradeDate ? absDaysDiffIso(lt.date, tx.tradeDate) : 999
+        );
+        if (dayDiff > 2) return false;
+
+        const qtyTol = Math.max(0.0001, Math.max(lt.quantity, tx.quantity) * 0.002);
+        const sameQty = Math.abs(lt.quantity - tx.quantity) <= qtyTol;
+        const ltTotal = lt.quantity * lt.price;
+        const totalTol = Math.max(1.0, Math.max(ltTotal, txTotal) * 0.03);
+        const sameTotal = Math.abs(ltTotal - txTotal) <= totalTol;
+
+        return sameQty && sameTotal;
+      });
+
+      if (dupLocal) {
+        return {
+          tx,
+          investment,
+          matchedAsset,
+          status: 'duplicate_local',
+          selectable: false,
+          reason: 'Já existe na carteira (planilha/manual)',
+        };
+      }
+    }
+
+    return {
+      tx,
+      investment,
+      matchedAsset,
+      status: 'new',
+      selectable: true,
+    };
+  });
+}
+
