@@ -169,6 +169,7 @@ export interface BinanceSyncBalance {
   coin: string;
   spotQty: number;
   earnQty: number;
+  fundingQty?: number;
   totalQty: number;
   priceUSD: number;
   valueUSD: number;
@@ -218,7 +219,8 @@ class BinanceHttpError extends Error {
   }
 }
 
-async function signedBinanceGet(
+async function signedBinanceRequest(
+  method: 'GET' | 'POST',
   host: string,
   endpoint: string,
   params: Record<string, string | number>,
@@ -239,7 +241,7 @@ async function signedBinanceGet(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const resp = await fetch(`${host}${endpoint}?${queryString}&signature=${signature}`, {
-      method: 'GET',
+      method,
       signal: controller.signal,
       headers: {
         'X-MBX-APIKEY': apiKey,
@@ -265,6 +267,28 @@ async function signedBinanceGet(
     if (err instanceof BinanceHttpError) throw err;
     throw new BinanceHttpError(0, err?.message || 'Erro de conexão com a Binance');
   }
+}
+
+function signedBinanceGet(
+  host: string,
+  endpoint: string,
+  params: Record<string, string | number>,
+  apiKey: string,
+  apiSecret: string,
+  timeoutMs = 7000
+): Promise<any> {
+  return signedBinanceRequest('GET', host, endpoint, params, apiKey, apiSecret, timeoutMs);
+}
+
+function signedBinancePost(
+  host: string,
+  endpoint: string,
+  params: Record<string, string | number>,
+  apiKey: string,
+  apiSecret: string,
+  timeoutMs = 7000
+): Promise<any> {
+  return signedBinanceRequest('POST', host, endpoint, params, apiKey, apiSecret, timeoutMs);
 }
 
 async function resolveWorkingBinanceHost(apiKey: string, apiSecret: string): Promise<{ host: string; account: any }> {
@@ -354,9 +378,10 @@ export async function syncBinanceAccount(options: {
       // non-fatal
     }
 
-    // 3. Collect Spot balances + Simple Earn Flexible & Locked balances
+    // 3. Collect Spot balances + Simple Earn Flexible & Locked + Funding Wallet (Fundos)
     const spotMap = new Map<string, number>();
     const earnMap = new Map<string, number>();
+    const fundingMap = new Map<string, number>();
     const rawBalances: any[] = Array.isArray(account?.balances) ? account.balances : [];
 
     for (const b of rawBalances) {
@@ -372,10 +397,11 @@ export async function syncBinanceAccount(options: {
       }
     }
 
-    // Also query Simple Earn Flexible & Locked positions (non-blocking)
-    const [flexRes, lockedRes] = await Promise.allSettled([
+    // Also query Simple Earn Flexible & Locked + Funding Wallet (Fundos) in parallel (non-blocking)
+    const [flexRes, lockedRes, fundingRes] = await Promise.allSettled([
       signedBinanceGet(host, '/sapi/v1/simple-earn/flexible/position', { size: 100 }, apiKey, apiSecret, 4500),
       signedBinanceGet(host, '/sapi/v1/simple-earn/locked/position', { size: 100 }, apiKey, apiSecret, 4500),
+      signedBinancePost(host, '/sapi/v1/asset/get-funding-asset', {}, apiKey, apiSecret, 4500),
     ]);
 
     if (flexRes.status === 'fulfilled' && Array.isArray(flexRes.value?.rows)) {
@@ -399,7 +425,20 @@ export async function syncBinanceAccount(options: {
       }
     }
 
-    const allCoins = new Set<string>([...spotMap.keys(), ...earnMap.keys()]);
+    const fundingFetchOk = fundingRes.status === 'fulfilled' && Array.isArray(fundingRes.value);
+    if (fundingFetchOk) {
+      for (const r of fundingRes.value) {
+        const coin = String(r.asset || '').trim().toUpperCase();
+        const amt =
+          (parseFloat(r.free) || 0) +
+          (parseFloat(r.locked) || 0) +
+          (parseFloat(r.freeze) || 0) +
+          (parseFloat(r.withdrawing) || 0);
+        if (coin && amt > 0) fundingMap.set(coin, (fundingMap.get(coin) || 0) + amt);
+      }
+    }
+
+    const allCoins = new Set<string>([...spotMap.keys(), ...earnMap.keys(), ...fundingMap.keys()]);
     const balances: BinanceSyncBalance[] = [];
 
     for (const coin of allCoins) {
@@ -409,7 +448,8 @@ export async function syncBinanceAccount(options: {
 
       const spotQty = spotMap.get(coin) || 0;
       const earnQty = earnMap.get(coin) || 0;
-      const totalQty = spotQty + earnQty;
+      const fundingQty = fundingMap.get(coin) || 0;
+      const totalQty = spotQty + earnQty + fundingQty;
       if (totalQty <= 1e-10) continue;
 
       const priceUSD = getCoinUsdPrice(coin, publicTickers, usdBrl);
@@ -420,6 +460,7 @@ export async function syncBinanceAccount(options: {
         coin,
         spotQty,
         earnQty,
+        fundingQty,
         totalQty: Number(totalQty.toFixed(8)),
         priceUSD: Number(priceUSD.toFixed(priceUSD < 1 ? 6 : 4)),
         valueUSD: Number(valueUSD.toFixed(2)),
@@ -459,7 +500,19 @@ export async function syncBinanceAccount(options: {
             const commQty = parseFloat(t.commission) || 0;
             const commAsset = String(t.commissionAsset || quote).toUpperCase();
             const commPriceUsd = getCoinUsdPrice(commAsset, publicTickers, usdBrl);
-            const costsUSD = Number((commQty * commPriceUsd).toFixed(4));
+            let finalQty = qty;
+            let finalPriceUSD = priceUSD;
+            let costsUSD = Number((commQty * commPriceUsd).toFixed(4));
+
+            // When Binance deducts Spot buy fee directly in the bought coin (e.g. BTC),
+            // reduce quantity to net received and fold fee into unit price so balance & cost stay exact.
+            if (t.isBuyer && commAsset === coin && commQty > 0 && commQty < qty) {
+              const totalPaidUSD = qty * priceUSD;
+              finalQty = qty - commQty;
+              finalPriceUSD = totalPaidUSD / finalQty;
+              costsUSD = 0;
+            }
+
             const dt = new Date(Number(t.time) || Date.now()).toISOString().slice(0, 10);
 
             if (t.isBuyer && STABLECOINS.has(quote) && !STABLECOINS.has(coin)) {
@@ -474,8 +527,8 @@ export async function syncBinanceAccount(options: {
               coin,
               date: dt,
               type: t.isBuyer ? 'buy' : 'sell',
-              quantity: Number(qty.toFixed(8)),
-              priceUSD: Number(priceUSD.toFixed(priceUSD < 1 ? 6 : 4)),
+              quantity: Number(finalQty.toFixed(8)),
+              priceUSD: Number(finalPriceUSD.toFixed(finalPriceUSD < 1 ? 6 : 4)),
               costsUSD,
               sourceLabel: 'Spot',
               pair,
@@ -700,7 +753,8 @@ export async function syncBinanceAccount(options: {
     }
 
     // 6c. Cross-endpoint dedupe: Binance can occasionally surface the same purchase in both
-    // Fiat/Pix and Convert or Spot (different order IDs, same coin/type/qty within ±1 day).
+    // Fiat/Pix and Convert/Spot (different order IDs, same coin/type/qty on the same date).
+    // Never drop distinct Spot vs Convert orders — only deduplicate when one leg is Fiat/Pix.
     const sourcePriority: Record<string, number> = { Spot: 3, Convert: 2, 'Fiat/Pix': 1, 'Saldo Inicial': 0 };
     const dateDiffDays = (a: string, b: string) => {
       const ta = Date.parse(a.slice(0, 10) + 'T00:00:00Z');
@@ -713,14 +767,16 @@ export async function syncBinanceAccount(options: {
     const dedupedCrossEndpoint: BinanceSyncTrade[] = [];
     let crossEndpointDupes = 0;
     for (const tr of prioritized) {
-      const duplicateOfHigher = dedupedCrossEndpoint.some(
-        (kept) =>
-          kept.coin === tr.coin &&
-          kept.type === tr.type &&
-          kept.sourceLabel !== tr.sourceLabel &&
-          dateDiffDays(kept.date, tr.date) <= 1 &&
-          Math.abs(kept.quantity - tr.quantity) <= Math.max(1e-7, Math.max(kept.quantity, tr.quantity) * 0.015)
-      );
+      const duplicateOfHigher =
+        tr.sourceLabel === 'Fiat/Pix' &&
+        dedupedCrossEndpoint.some(
+          (kept) =>
+            kept.coin === tr.coin &&
+            kept.type === tr.type &&
+            kept.sourceLabel !== tr.sourceLabel &&
+            dateDiffDays(kept.date, tr.date) <= 1 &&
+            Math.abs(kept.quantity - tr.quantity) <= Math.max(1e-7, Math.max(kept.quantity, tr.quantity) * 0.01)
+        );
       if (duplicateOfHigher) {
         crossEndpointDupes += 1;
         continue;
@@ -762,7 +818,7 @@ export async function syncBinanceAccount(options: {
           isSnapshotFallback: true,
         });
         snapshotAdjustmentsCount += 1;
-      } else if (-diffQty > tol && bal.priceUSD > 0 && -diffQty * bal.priceUSD >= 1) {
+      } else if (fundingFetchOk && -diffQty > tol && bal.priceUSD > 0 && -diffQty * bal.priceUSD >= 1) {
         trades.push({
           externalId: `bn_adj_out_${bal.coin}_${bal.totalQty.toFixed(6)}`,
           coin: bal.coin,
@@ -778,24 +834,26 @@ export async function syncBinanceAccount(options: {
       }
     }
 
-    // If fetched history left a positive net for a coin whose live Binance balance is now 0,
-    // neutralize it so a clean Binance reconciliation matches actual live holdings.
-    for (const [coin, netQty] of netByCoin.entries()) {
-      if (balanceCoinSet.has(coin) || netQty <= 1e-7) continue;
-      const unitUsd = getCoinUsdPrice(coin, publicTickers, usdBrl);
-      if (unitUsd > 0 && netQty * unitUsd >= 1) {
-        trades.push({
-          externalId: `bn_adj_out_${coin}_0.000000`,
-          coin,
-          date: today,
-          type: 'sell',
-          quantity: Number(netQty.toFixed(8)),
-          priceUSD: unitUsd,
-          costsUSD: 0,
-          sourceLabel: 'Saldo Inicial',
-          isSnapshotFallback: true,
-        });
-        snapshotAdjustmentsCount += 1;
+    // If fetched history left a positive net for a coin whose live Binance balance (Spot+Earn+Fundos) is 0,
+    // neutralize it ONLY when Funding Wallet was also fetched cleanly.
+    if (fundingFetchOk) {
+      for (const [coin, netQty] of netByCoin.entries()) {
+        if (balanceCoinSet.has(coin) || netQty <= 1e-7) continue;
+        const unitUsd = getCoinUsdPrice(coin, publicTickers, usdBrl);
+        if (unitUsd > 0 && netQty * unitUsd >= 1) {
+          trades.push({
+            externalId: `bn_adj_out_${coin}_0.000000`,
+            coin,
+            date: today,
+            type: 'sell',
+            quantity: Number(netQty.toFixed(8)),
+            priceUSD: unitUsd,
+            costsUSD: 0,
+            sourceLabel: 'Saldo Inicial',
+            isSnapshotFallback: true,
+          });
+          snapshotAdjustmentsCount += 1;
+        }
       }
     }
 

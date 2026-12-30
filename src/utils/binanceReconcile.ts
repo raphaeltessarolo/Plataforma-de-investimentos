@@ -7,6 +7,7 @@ export interface BinanceApiBalance {
   coin: string;
   spotQty: number;
   earnQty: number;
+  fundingQty?: number;
   totalQty: number;
   priceUSD: number;
   valueUSD: number;

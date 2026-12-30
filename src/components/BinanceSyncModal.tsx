@@ -231,12 +231,18 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
     // 2. Resolve or create Crypto assets (all priced in USD so InvestDash converts automatically via live USDBRL)
     const byTicker = new Map(assets.map((a) => [a.ticker.toUpperCase(), a]));
     const balPriceMap = new Map(previewBalances.map((b) => [b.coin.toUpperCase(), b.priceUSD]));
-    const newAssets: Asset[] = [];
+    const assetsToUpsert: Asset[] = [];
+    const seenAssetTickers = new Set<string>();
 
     for (const tr of tradesToSave) {
       const ticker = tr.coin.toUpperCase();
-      if (!byTicker.has(ticker)) {
-        const livePrice = balPriceMap.get(ticker) || quotes[ticker]?.price || tr.priceUSD;
+      if (seenAssetTickers.has(ticker)) continue;
+      seenAssetTickers.add(ticker);
+
+      const existing = byTicker.get(ticker);
+      const livePrice = balPriceMap.get(ticker) || quotes[ticker]?.price || tr.priceUSD;
+
+      if (!existing) {
         const isStable = ['USDT', 'USDC', 'FDUSD', 'BUSD', 'DAI', 'TUSD', 'USDE', 'RLUSD'].includes(ticker);
         const created: Asset = {
           id: uid('ast'),
@@ -250,12 +256,25 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
           currentPrice: livePrice,
         };
         byTicker.set(ticker, created);
-        newAssets.push(created);
+        assetsToUpsert.push(created);
+      } else if (
+        existing.category === 'Cripto' &&
+        (existing.currency !== 'USD' || existing.manualPriceOverride || !existing.currentPrice)
+      ) {
+        // Ensure Binance USD transactions are never evaluated with BRL currency (5.7x error) or frozen manual price
+        const normalized: Asset = {
+          ...existing,
+          currency: 'USD',
+          manualPriceOverride: false,
+          currentPrice: livePrice > 0 ? livePrice : existing.currentPrice,
+        };
+        byTicker.set(ticker, normalized);
+        assetsToUpsert.push(normalized);
       }
     }
 
-    if (newAssets.length > 0) {
-      await bulkUpsertAssets(newAssets);
+    if (assetsToUpsert.length > 0) {
+      await bulkUpsertAssets(assetsToUpsert);
     }
 
     // 3. Optionally replace stale Binance-managed transactions (never touches other brokers)
@@ -683,7 +702,7 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
                     <thead className="border-b border-slate-100 bg-slate-50 text-[10px] uppercase text-slate-500">
                       <tr>
                         <th className="px-3 py-1.5">Moeda</th>
-                        <th className="px-2 py-1.5 text-right">Spot + Earn</th>
+                        <th className="px-2 py-1.5 text-right">Spot + Earn + Fundos</th>
                         <th className="px-2 py-1.5 text-right">Cotação (US$)</th>
                         <th className="px-3 py-1.5 text-right">Valor (R$)</th>
                       </tr>
@@ -696,6 +715,11 @@ export function BinanceSyncModal({ open, onClose }: BinanceSyncModalProps) {
                             {b.earnQty > 0 && (
                               <span className="ml-1.5 rounded bg-amber-100 px-1 py-0.5 text-[9px] font-semibold text-amber-800">
                                 Earn
+                              </span>
+                            )}
+                            {(b.fundingQty || 0) > 0 && (
+                              <span className="ml-1 rounded bg-sky-100 px-1 py-0.5 text-[9px] font-semibold text-sky-800">
+                                Fundos
                               </span>
                             )}
                           </td>
